@@ -1,0 +1,46 @@
+drm/msm/dp: pick the eDP bpp again once the link capabilities are known
+
+msm_dp_display_atomic_pre_enable() chooses the bpp before
+msm_dp_display_prepare_link() has read the eDP sink's DPCD, so the first
+modeset after boot computes a data rate of 0 and falls back to 18 bpp. On the
+Acer Aspire 16 AI (AUO B160UAK01.L, 8 bpc, 2 lanes HBR2, 1920x1200@120) the
+panel stayed at 6 bpc until the next full modeset, which picked 24 bpp.
+
+---
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index dd67a2b..b34b211 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -971,6 +971,23 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
+ 	return 0;
+ }
+ 
++/*
++ * .atomic_pre_enable() picks the bpp, but on eDP the link capabilities are only
++ * read in .atomic_enable(). The first modeset therefore sees a link without
++ * lanes or rate and falls back to 18 bpp. Pick it again once they are known.
++ */
++static void msm_dp_display_update_edp_bpp(struct msm_dp_display_private *dp)
++{
++	struct msm_dp_display_mode *dp_mode = &dp->panel->msm_dp_mode;
++	u32 bpp = dp->panel->connector->display_info.bpc * 3;
++
++	if (dp->panel->video_test || dp_mode->dsc_en || !dp_mode->drm_mode.clock)
++		return;
++
++	dp_mode->bpp = msm_dp_panel_get_mode_bpp(dp->panel, bpp ? bpp : 24,
++						 dp_mode->drm_mode.clock);
++}
++
+ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
+ {
+ 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+@@ -983,6 +1000,8 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
+ 		rc = msm_dp_hpd_plug_handle(dp);
+ 		if (rc)
+ 			return rc;
++
++		msm_dp_display_update_edp_bpp(dp);
+ 	}
+ 
+ 	rc = pm_runtime_resume_and_get(&msm_dp_display->pdev->dev);

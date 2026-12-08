@@ -1,0 +1,164 @@
+Input: gpio_keys - wake up from switches by level, not by edge
+
+On the Acer Aspire 16 AI the lid switch (tlmm 92, behind the PDC) fires falsely
+in deep sleep and wakes the laptop every 27 to 87 seconds. Arm the wake-up only
+if the line is not at the wake-up level yet, and wait for that level.
+Also pick the next edge again on resume: with emulated dual edges, a lid moved
+during sleep could leave its next change unnoticed.
+
+---
+diff --git a/drivers/input/keyboard/gpio_keys.c b/drivers/input/keyboard/gpio_keys.c
+index 129fc42..02fb0ee 100644
+--- a/drivers/input/keyboard/gpio_keys.c
++++ b/drivers/input/keyboard/gpio_keys.c
+@@ -47,6 +47,7 @@ struct gpio_button_data {
+ 	unsigned int irq;
+ 	unsigned int wakeirq;
+ 	unsigned int wakeup_trigger_type;
++	unsigned int wakeup_level_type;	/* set while a switch is armed by level */
+ 
+ 	spinlock_t lock;
+ 	bool disabled;
+@@ -941,11 +942,38 @@ static int gpio_keys_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++/*
++ * Edge wake-ups can fire falsely in deep sleep (the lid switch of the Acer
++ * Aspire 16 AI, behind the Qualcomm PDC). For a switch that wakes the system
++ * on one edge, wait for the line's level instead. That only works if the line
++ * is not at that level yet; if it is, there is nothing to wake up for.
++ */
++static unsigned int __maybe_unused
++gpio_keys_switch_wakeup_level(struct gpio_button_data *bdata)
++{
++	if (bdata->button->type != EV_SW || bdata->wakeirq ||
++	    !bdata->gpiod || gpiod_cansleep(bdata->gpiod))
++		return 0;
++
++	switch (bdata->wakeup_trigger_type) {
++	case IRQ_TYPE_EDGE_RISING:
++		return IRQ_TYPE_LEVEL_HIGH;
++	case IRQ_TYPE_EDGE_FALLING:
++		return IRQ_TYPE_LEVEL_LOW;
++	default:
++		return 0;
++	}
++}
++
+ static int __maybe_unused
+ gpio_keys_button_enable_wakeup(struct gpio_button_data *bdata)
+ {
++	unsigned int level = gpio_keys_switch_wakeup_level(bdata);
+ 	int error;
+ 
++	if (level && gpiod_get_raw_value(bdata->gpiod) == (level == IRQ_TYPE_LEVEL_HIGH))
++		return 0;
++
+ 	error = enable_irq_wake(bdata->irq);
+ 	if (error) {
+ 		dev_err(bdata->input->dev.parent,
+@@ -971,6 +999,8 @@ gpio_keys_button_enable_wakeup(struct gpio_button_data *bdata)
+ 		disable_irq(bdata->irq);
+ 	}
+ 
++	bdata->wakeup_level_type = level;
++
+ 	return 0;
+ }
+ 
+@@ -979,6 +1009,8 @@ gpio_keys_button_disable_wakeup(struct gpio_button_data *bdata)
+ {
+ 	int error;
+ 
++	bdata->wakeup_level_type = 0;
++
+ 	if (bdata->wakeirq) {
+ 		enable_irq(bdata->irq);
+ 		disable_irq(bdata->wakeirq);
+@@ -1025,7 +1057,7 @@ gpio_keys_enable_wakeup(struct gpio_keys_drvdata *ddata)
+ err_out:
+ 	while (i--) {
+ 		bdata = &ddata->data[i];
+-		if (bdata->button->wakeup)
++		if (irqd_is_wakeup_set(irq_get_irq_data(bdata->irq)))
+ 			gpio_keys_button_disable_wakeup(bdata);
+ 		bdata->suspended = false;
+ 	}
+@@ -1071,7 +1103,7 @@ static int gpio_keys_resume(struct device *dev)
+ {
+ 	struct gpio_keys_drvdata *ddata = dev_get_drvdata(dev);
+ 	struct input_dev *input = ddata->input;
+-	int error;
++	int error, i;
+ 
+ 	if (device_may_wakeup(dev)) {
+ 		gpio_keys_disable_wakeup(ddata);
+@@ -1085,11 +1117,66 @@ static int gpio_keys_resume(struct device *dev)
+ 		}
+ 	}
+ 
++	/*
++	 * Where both edges are emulated, the interrupt waits for one edge at a
++	 * time. A switch that moved while its interrupt was off needs the next
++	 * one picked again, or its next change goes unnoticed.
++	 */
++	for (i = 0; i < ddata->pdata->nbuttons; i++) {
++		struct gpio_button_data *bdata = &ddata->data[i];
++
++		if (bdata->wakeup_trigger_type)
++			irq_set_irq_type(bdata->irq, IRQ_TYPE_EDGE_BOTH);
++	}
++
+ 	gpio_keys_report_state(ddata);
+ 	return 0;
+ }
+ 
+-static DEFINE_SIMPLE_DEV_PM_OPS(gpio_keys_pm_ops, gpio_keys_suspend, gpio_keys_resume);
++/*
++ * The level trigger is only set while device interrupts are suspended. Then the
++ * first interrupt disables the line and wakes the system; at any other time the
++ * level would keep firing.
++ */
++static int gpio_keys_set_wakeup_level(struct device *dev, bool level)
++{
++	struct gpio_keys_drvdata *ddata = dev_get_drvdata(dev);
++	int i, error, ret = 0;
++
++	for (i = 0; i < ddata->pdata->nbuttons; i++) {
++		struct gpio_button_data *bdata = &ddata->data[i];
++
++		if (!bdata->wakeup_level_type)
++			continue;
++
++		error = irq_set_irq_type(bdata->irq, level ? bdata->wakeup_level_type :
++							     bdata->wakeup_trigger_type);
++		if (error) {
++			dev_err(dev, "failed to set wakeup level trigger for IRQ %d: %d\n",
++				bdata->irq, error);
++			ret = error;
++		}
++	}
++
++	return ret;
++}
++
++static int gpio_keys_suspend_noirq(struct device *dev)
++{
++	/* on failure the edge trigger stays in place */
++	gpio_keys_set_wakeup_level(dev, true);
++	return 0;
++}
++
++static int gpio_keys_resume_noirq(struct device *dev)
++{
++	return gpio_keys_set_wakeup_level(dev, false);
++}
++
++static const struct dev_pm_ops gpio_keys_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(gpio_keys_suspend, gpio_keys_resume)
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(gpio_keys_suspend_noirq, gpio_keys_resume_noirq)
++};
+ 
+ static void gpio_keys_shutdown(struct platform_device *pdev)
+ {

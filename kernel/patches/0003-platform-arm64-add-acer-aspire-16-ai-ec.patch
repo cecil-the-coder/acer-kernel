@@ -1,0 +1,419 @@
+platform: arm64: add the Acer Aspire 16 AI embedded controller
+
+Sends the SoC temperature the EC needs to run the fan, reports the fan speed
+and announces system sleep, following Acer's ACPI tables.
+
+---
+diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
+index 3d3e5df..6973cdb 100644
+--- a/drivers/platform/arm64/Kconfig
++++ b/drivers/platform/arm64/Kconfig
+@@ -151,6 +151,17 @@ config EC_LENOVO_THINKPAD_T14S
+ 
+ 	  Say M or Y here to include this support.
+ 
++config EC_ACER_ASPIRE_AI
++	tristate "Acer Aspire 16 AI (Snapdragon X) Embedded Controller driver"
++	depends on ARCH_QCOM || COMPILE_TEST
++	depends on I2C && HWMON && THERMAL
++	help
++	  Driver for the embedded controller of the Acer Aspire 16 AI
++	  (A16-11M). It sends the SoC temperature the EC needs to run the
++	  fan, reports the fan speed and tells the EC about system sleep.
++
++	  Without it, or a userspace replacement, the fan never starts.
++
+ config EC_QCOM_HAMOA
+ 	tristate "Embedded Controller driver for Qualcomm Hamoa/Glymur reference devices"
+ 	depends on ARCH_QCOM || COMPILE_TEST
+diff --git a/drivers/platform/arm64/Makefile b/drivers/platform/arm64/Makefile
+index fe4c493..00b86cb 100644
+--- a/drivers/platform/arm64/Makefile
++++ b/drivers/platform/arm64/Makefile
+@@ -7,6 +7,7 @@
+ 
+ obj-$(CONFIG_DELL_ARM64_HOTKEYS)	+= dell-arm64-hotkeys.o
+ obj-$(CONFIG_EC_ACER_ASPIRE1)	+= acer-aspire1-ec.o
++obj-$(CONFIG_EC_ACER_ASPIRE_AI)	+= acer-aspire-ai-ec.o
+ obj-$(CONFIG_EC_HP_OMNIBOOK5)	+= hp-omnibook-5-ec.o
+ obj-$(CONFIG_EC_ASUS_GLYMUR) += asus-glymur-ec.o
+ obj-$(CONFIG_EC_ASUS_PROART_PZ13) += asus-proart-pz13-ec.o
+diff --git a/drivers/platform/arm64/acer-aspire-ai-ec.c b/drivers/platform/arm64/acer-aspire-ai-ec.c
+new file mode 100644
+index 0000000..fb16a3e
+--- /dev/null
++++ b/drivers/platform/arm64/acer-aspire-ai-ec.c
+@@ -0,0 +1,373 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Embedded controller of the Acer Aspire 16 AI (A16-11M, Snapdragon X).
++ *
++ * A Compal design at i2c address 0x70. It runs the fan from a SoC temperature
++ * that the host has to send, and turns off the keyboard light and power LED
++ * when the host announces sleep. Both follow Acer's ACPI tables (I2C6 _DSM,
++ * functions 1 and 2).
++ */
++
++#include <linux/cleanup.h>
++#include <linux/delay.h>
++#include <linux/hwmon.h>
++#include <linux/i2c.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm.h>
++#include <linux/string.h>
++#include <linux/thermal.h>
++#include <linux/workqueue.h>
++
++#define ACER_EC_BLOCK_READ	0x01
++#define ACER_EC_BLOCK_WRITE	0x02
++#define ACER_EC_RESP_LEN	6
++
++#define ACER_EC_CMD_RAM_READ	0xb0
++#define ACER_EC_CMD_RAM_WRITE	0xb1
++
++/* EC RAM */
++#define ACER_EC_FAN_RPM_LO	0x9a
++#define ACER_EC_FAN_RPM_HI	0x9b
++#define ACER_EC_SLEEP		0xa6	/* the EC clears the bits after the exit */
++#define ACER_EC_SLEEP_ENTER	BIT(6)
++#define ACER_EC_SLEEP_EXIT	BIT(7)
++#define ACER_EC_TEMP_LO		0xb0	/* SoC temperature, 0.1 degrees C */
++#define ACER_EC_TEMP_HI		0xb1
++
++#define ACER_EC_INTERVAL	msecs_to_jiffies(1000)
++
++/* All in 0.1 degrees C */
++#define ACER_EC_TEMP_FAILSAFE	800	/* no reading */
++#define ACER_EC_TEMP_MAX	1500
++#define ACER_EC_FAN_ON		450
++#define ACER_EC_FAN_OFF		420
++#define ACER_EC_FAN_LINEAR	550
++#define ACER_EC_REPORT_IDLE	300	/* below the EC's own fan start at 35 */
++#define ACER_EC_REPORT_START	350
++
++static const char * const acer_ec_zones[] = {
++	"aoss0-thermal", "aoss1-thermal", "aoss2-thermal",
++	"cpu0-0-btm-thermal", "cpu0-0-top-thermal",
++	"cpu0-1-btm-thermal", "cpu0-1-top-thermal",
++	"cpu0-2-btm-thermal", "cpu0-2-top-thermal",
++	"cpu0-3-btm-thermal", "cpu0-3-top-thermal",
++	"cpu1-0-btm-thermal", "cpu1-0-top-thermal",
++	"cpu1-1-btm-thermal", "cpu1-1-top-thermal",
++	"cpu1-2-btm-thermal", "cpu1-2-top-thermal",
++	"cpu1-3-btm-thermal", "cpu1-3-top-thermal",
++	"cpuss0-btm-thermal", "cpuss0-top-thermal",
++	"cpuss1-btm-thermal", "cpuss1-top-thermal",
++	"gpuss-0-thermal", "gpuss-1-thermal", "gpuss-2-thermal", "gpuss-3-thermal",
++	"mem-thermal", "video-thermal",
++	"nsp0-thermal", "nsp1-thermal", "nsp2-thermal", "nsp3-thermal",
++};
++
++struct acer_ec {
++	struct i2c_client *client;
++	struct mutex lock;	/* serializes the EC's request/response mailbox */
++	struct workqueue_struct *wq;
++	struct delayed_work work;
++	bool fan_on;
++	bool exit_pending;	/* the EC still has to hear that we are awake */
++};
++
++static int acer_ec_write(struct acer_ec *ec, u8 addr, u8 val)
++{
++	u8 req[] = { ACER_EC_CMD_RAM_WRITE, addr, val, 0, 0 };
++
++	lockdep_assert_held(&ec->lock);
++
++	return i2c_smbus_write_i2c_block_data(ec->client, ACER_EC_BLOCK_WRITE,
++					      sizeof(req), req);
++}
++
++static int acer_ec_read(struct acer_ec *ec, u8 addr)
++{
++	u8 req[] = { ACER_EC_CMD_RAM_READ, addr, 0, 0, 0 };
++	u8 resp[ACER_EC_RESP_LEN];
++	int ret;
++
++	lockdep_assert_held(&ec->lock);
++
++	ret = i2c_smbus_write_i2c_block_data(ec->client, ACER_EC_BLOCK_WRITE,
++					     sizeof(req), req);
++	if (ret < 0)
++		return ret;
++
++	usleep_range(2000, 3000);
++
++	ret = i2c_smbus_read_i2c_block_data(ec->client, ACER_EC_BLOCK_READ,
++					    sizeof(resp), resp);
++	if (ret < 0)
++		return ret;
++	if (ret != sizeof(resp))
++		return -EIO;
++
++	return resp[0];
++}
++
++static int acer_ec_send_temp(struct acer_ec *ec, unsigned int temp)
++{
++	int ret;
++
++	guard(mutex)(&ec->lock);
++
++	ret = acer_ec_write(ec, ACER_EC_TEMP_LO, temp & 0xff);
++	if (ret < 0)
++		return ret;
++
++	return acer_ec_write(ec, ACER_EC_TEMP_HI, temp >> 8);
++}
++
++/* Retried by the work until the EC has taken it. */
++static void acer_ec_announce_exit(struct acer_ec *ec)
++{
++	int ret;
++
++	guard(mutex)(&ec->lock);
++
++	if (!ec->exit_pending)
++		return;
++
++	ret = acer_ec_read(ec, ACER_EC_SLEEP);
++	if (ret >= 0)
++		ret = acer_ec_write(ec, ACER_EC_SLEEP, ret | ACER_EC_SLEEP_EXIT);
++	if (ret < 0)
++		dev_warn_ratelimited(&ec->client->dev,
++				     "failed to announce wake-up: %d\n", ret);
++	else
++		ec->exit_pending = false;
++}
++
++/*
++ * The hottest zone in 0.1 degrees C, or the failsafe if no CPU zone can be
++ * read: the others alone say too little.
++ */
++static int acer_ec_soc_temp(void)
++{
++	int i, temp, max = INT_MIN;
++	bool cpu = false;
++
++	for (i = 0; i < ARRAY_SIZE(acer_ec_zones); i++) {
++		struct thermal_zone_device *tz;
++
++		/* looked up every time: the sensor driver may come and go */
++		tz = thermal_zone_get_zone_by_name(acer_ec_zones[i]);
++		if (IS_ERR(tz) || thermal_zone_get_temp(tz, &temp))
++			continue;
++
++		max = max(max, temp);
++		cpu |= strstarts(acer_ec_zones[i], "cpu");
++	}
++
++	if (!cpu)
++		return ACER_EC_TEMP_FAILSAFE;
++
++	return clamp(max / 100, 0, ACER_EC_TEMP_MAX);
++}
++
++/*
++ * The EC starts the fan at 35 degrees, which this SoC exceeds when idle. Start
++ * it at 45 instead and catch up with the real temperature at 55.
++ */
++static unsigned int acer_ec_shape(struct acer_ec *ec, int temp)
++{
++	if (ec->fan_on)
++		ec->fan_on = temp >= ACER_EC_FAN_OFF;
++	else
++		ec->fan_on = temp >= ACER_EC_FAN_ON;
++
++	if (!ec->fan_on)
++		return ACER_EC_REPORT_IDLE;
++	if (temp >= ACER_EC_FAN_LINEAR)
++		return temp;
++
++	return max(ACER_EC_REPORT_START,
++		   ACER_EC_REPORT_START + (temp - ACER_EC_FAN_ON) * 2);
++}
++
++static void acer_ec_work(struct work_struct *work)
++{
++	struct acer_ec *ec = container_of(to_delayed_work(work), struct acer_ec, work);
++	int ret;
++
++	acer_ec_announce_exit(ec);
++
++	ret = acer_ec_send_temp(ec, acer_ec_shape(ec, acer_ec_soc_temp()));
++	if (ret < 0)
++		dev_warn_ratelimited(&ec->client->dev,
++				     "failed to send the temperature: %d\n", ret);
++
++	queue_delayed_work(ec->wq, &ec->work, ACER_EC_INTERVAL);
++}
++
++static umode_t acer_ec_hwmon_is_visible(const void *data, enum hwmon_sensor_types type,
++					u32 attr, int channel)
++{
++	return 0444;
++}
++
++static int acer_ec_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			      u32 attr, int channel, long *val)
++{
++	struct acer_ec *ec = dev_get_drvdata(dev);
++	int lo, hi;
++
++	if (type != hwmon_fan || attr != hwmon_fan_input)
++		return -EOPNOTSUPP;
++
++	guard(mutex)(&ec->lock);
++
++	lo = acer_ec_read(ec, ACER_EC_FAN_RPM_LO);
++	if (lo < 0)
++		return lo;
++	hi = acer_ec_read(ec, ACER_EC_FAN_RPM_HI);
++	if (hi < 0)
++		return hi;
++
++	*val = hi << 8 | lo;
++	return 0;
++}
++
++static const struct hwmon_ops acer_ec_hwmon_ops = {
++	.is_visible = acer_ec_hwmon_is_visible,
++	.read = acer_ec_hwmon_read,
++};
++
++static const struct hwmon_channel_info * const acer_ec_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(fan, HWMON_F_INPUT),
++	NULL
++};
++
++static const struct hwmon_chip_info acer_ec_hwmon_chip = {
++	.ops = &acer_ec_hwmon_ops,
++	.info = acer_ec_hwmon_info,
++};
++
++/* The EC goes on with the last temperature, which is at most a second old. */
++static void acer_ec_stop(void *data)
++{
++	struct acer_ec *ec = data;
++
++	cancel_delayed_work_sync(&ec->work);
++}
++
++static void acer_ec_destroy_wq(void *data)
++{
++	destroy_workqueue(data);
++}
++
++static int acer_ec_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct device *hwmon;
++	struct acer_ec *ec;
++	int ret;
++
++	ec = devm_kzalloc(dev, sizeof(*ec), GFP_KERNEL);
++	if (!ec)
++		return -ENOMEM;
++
++	ec->client = client;
++	i2c_set_clientdata(client, ec);
++	INIT_DELAYED_WORK(&ec->work, acer_ec_work);
++
++	ret = devm_mutex_init(dev, &ec->lock);
++	if (ret)
++		return ret;
++
++	scoped_guard(mutex, &ec->lock)
++		ret = acer_ec_read(ec, ACER_EC_SLEEP);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "the EC does not answer\n");
++
++	/*
++	 * After a sleep that ended in a reset the EC still thinks we are asleep
++	 * and turns every key into a power button press, even if the enter bit
++	 * is gone. Always tell it that we are awake.
++	 */
++	dev_info(dev, "EC sleep flags at probe: %#04x\n", ret);
++	ec->exit_pending = true;
++
++	ec->wq = alloc_ordered_workqueue("acer_ec", WQ_MEM_RECLAIM | WQ_HIGHPRI);
++	if (!ec->wq)
++		return -ENOMEM;
++	ret = devm_add_action_or_reset(dev, acer_ec_destroy_wq, ec->wq);
++	if (ret)
++		return ret;
++
++	hwmon = devm_hwmon_device_register_with_info(dev, "acer_ec", ec,
++						     &acer_ec_hwmon_chip, NULL);
++	if (IS_ERR(hwmon))
++		return PTR_ERR(hwmon);
++
++	ret = devm_add_action(dev, acer_ec_stop, ec);
++	if (ret)
++		return ret;
++
++	queue_delayed_work(ec->wq, &ec->work, 0);
++	dev_info(dev, "sending the SoC temperature to the EC\n");
++
++	return 0;
++}
++
++static void acer_ec_shutdown(struct i2c_client *client)
++{
++	acer_ec_stop(i2c_get_clientdata(client));
++}
++
++static int acer_ec_suspend(struct device *dev)
++{
++	struct acer_ec *ec = dev_get_drvdata(dev);
++	int ret;
++
++	cancel_delayed_work_sync(&ec->work);
++
++	guard(mutex)(&ec->lock);
++
++	ret = acer_ec_read(ec, ACER_EC_SLEEP);
++	if (ret >= 0)
++		ret = acer_ec_write(ec, ACER_EC_SLEEP, ret | ACER_EC_SLEEP_ENTER);
++	if (ret < 0)
++		dev_warn(dev, "failed to announce sleep: %d\n", ret);
++
++	/* only the lights depend on it: sleep anyway */
++	return 0;
++}
++
++static int acer_ec_resume(struct device *dev)
++{
++	struct acer_ec *ec = dev_get_drvdata(dev);
++
++	scoped_guard(mutex, &ec->lock)
++		ec->exit_pending = true;
++
++	/* announces the wake-up first, then sends the temperature */
++	queue_delayed_work(ec->wq, &ec->work, 0);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(acer_ec_pm_ops, acer_ec_suspend, acer_ec_resume);
++
++static const struct of_device_id acer_ec_of_match[] = {
++	{ .compatible = "acer,aspire-a16-11m-ec" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, acer_ec_of_match);
++
++static struct i2c_driver acer_ec_driver = {
++	.driver = {
++		.name = "acer-aspire-ai-ec",
++		.of_match_table = acer_ec_of_match,
++		.pm = pm_sleep_ptr(&acer_ec_pm_ops),
++	},
++	.probe = acer_ec_probe,
++	.shutdown = acer_ec_shutdown,
++};
++module_i2c_driver(acer_ec_driver);
++
++MODULE_DESCRIPTION("Acer Aspire 16 AI embedded controller");
++MODULE_LICENSE("GPL");
