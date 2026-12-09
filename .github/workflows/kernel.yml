@@ -26,7 +26,8 @@ jobs:
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift
-          sudo mkdir -p -m 0777 /var/cache/ccache
+          # Owned by the runner user, or the cache restore (tar, not root) cannot set its mode and fails
+          sudo install -d -m 0777 -o "$(id -un)" -g "$(id -gn)" /var/cache/ccache
           df -h /
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -56,8 +57,15 @@ jobs:
           nix-store --export $(nix-store -qR "$out" "$modules" "$config") | zstd -T0 -10 > "$VARIANT.closure.zst"
           printf '%s\n' "$out" "$modules" "$config" > paths.txt
           sha256sum "$VARIANT.closure.zst" paths.txt > SHA256SUMS
-          gh release create "$VARIANT-$GITHUB_RUN_NUMBER" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "$VARIANT #$GITHUB_RUN_NUMBER" --notes-file paths.txt "$VARIANT.closure.zst" paths.txt SHA256SUMS
+          { echo "Built from $GITHUB_SHA."; echo; cat paths.txt; } > notes.txt
+          release() {
+            gh release create "$VARIANT-$GITHUB_RUN_NUMBER" -R "$GITHUB_REPOSITORY" --target "$1" --prerelease \
+              --title "$VARIANT #$GITHUB_RUN_NUMBER" --notes-file notes.txt "$VARIANT.closure.zst" paths.txt SHA256SUMS
+          }
+          # The token may not tag a commit whose workflow files differ from the default branch's
+          # (a workflow change pushed during the build): then tag the branch head instead; the
+          # notes still name the commit that was built.
+          release "$GITHUB_SHA" || release "$(git rev-parse "origin/$GITHUB_REF_NAME" 2>/dev/null || echo "$GITHUB_REF_NAME")"
       - name: Trim the compiler cache
         if: always()
         continue-on-error: true
