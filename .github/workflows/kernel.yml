@@ -45,16 +45,6 @@ jobs:
           sudo chmod -R a+rwX /var/cache/ccache
           nix build -L --max-jobs 1 --cores 0 ".#$VARIANT^*" 2>&1 | grep --line-buffered -vE '> +(CC|LD|AR|AS|HOSTCC|INSTALL|ZSTD|STRIP|SIGN|BTF) '
           df -h /
-      - name: Trim the compiler cache
-        if: always()
-        run: |
-          sudo env CCACHE_DIR=/var/cache/ccache "$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#ccache | head -1)/bin/ccache" -M 4G -c -s
-          sudo chmod -R a+rX /var/cache/ccache
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always()
-        with:
-          path: /var/cache/ccache
-          key: ccache-${{ inputs.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,3 +58,15 @@ jobs:
           sha256sum "$VARIANT.closure.zst" paths.txt > SHA256SUMS
           gh release create "$VARIANT-$GITHUB_RUN_NUMBER" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
             --title "$VARIANT #$GITHUB_RUN_NUMBER" --notes-file paths.txt "$VARIANT.closure.zst" paths.txt SHA256SUMS
+      - name: Trim the compiler cache
+        if: always()
+        continue-on-error: true
+        run: |
+          sudo env CCACHE_DIR=/var/cache/ccache "$(nix build --no-link --print-out-paths --inputs-from . "nixpkgs#ccache^out")/bin/ccache" -M 4G -c -s
+          sudo chmod -R a+rX /var/cache/ccache
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        continue-on-error: true
+        with:
+          path: /var/cache/ccache
+          key: ccache-${{ inputs.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
