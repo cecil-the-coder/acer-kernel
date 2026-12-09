@@ -1,0 +1,726 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] HID: add a driver for the Acer Aspire 16 AI keyboard
+
+The keyboard controller of the Acer Aspire 16 AI (A16-11M, Snapdragon X)
+appears as two HID-over-I2C devices with VID:PID 1025:174B. hid-generic
+handles the normal keys, but some keys, the mic-mute LED and the fan
+mode need help:
+
+- On the keyboard device, vendor report 8 declares one input bit, while
+  Fn+F4 sets bit 3, so hid-input drops the mic-mute key. Fix the report
+  count in the report descriptor and map that bit to KEY_MICMUTE. The
+  same report carries the mic-mute LED (LED page, System Microphone
+  Mute), which only reacts to SET_REPORT; register it as LED class device
+  "platform::micmute" with the audio-micmute trigger, and restore it after
+  the controller was reset in resume.
+
+- The second device sits next to the embedded controller and sends
+  16-bit codes in input reports 4 and 6: the Acer key, the "My Key" key,
+  the mode key, and notifications for Fn lock and touchpad on/off, which
+  the EC switches itself. Report them through a sparse keymap, so that
+  hwdb can remap them.
+
+- The same device's feature report 0xa0 carries EC commands (SET_REPORT,
+  then GET_REPORT for the reply). Class 4 is the fan mode: Normal, plus
+  Silent, Performance and Turbo as the EC's capability bits allow. Offer
+  it as a platform profile (quiet, balanced, performance, max-power). The
+  mode key stays a plain key event, so userspace decides. If the EC does
+  not answer the capability query, only the profile is left out. After a
+  controller reset in resume, the last mode set is restored only if the
+  EC reads back something else.
+
+The two devices are told apart by their reports, not by bus address.
+
+---
+ drivers/hid/Kconfig              |  16 +
+ drivers/hid/Makefile             |   1 +
+ drivers/hid/hid-acer-aspire-ai.c | 626 +++++++++++++++++++++++++++++++
+ drivers/hid/hid-ids.h            |   3 +
+ 4 files changed, 646 insertions(+)
+
+diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
+index 3d0f60d..c133ff8 100644
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -122,6 +122,22 @@ config HID_ACCUTOUCH
+ 
+ 	  Say Y here if you have a Accutouch 2216 touch controller.
+ 
++config HID_ACER_ASPIRE_AI
++	tristate "Acer Aspire 16 AI keyboard"
++	depends on ACPI
++	depends on LEDS_CLASS
++	select ACPI_PLATFORM_PROFILE
++	select INPUT_SPARSEKMAP
++	help
++	  Support for the keyboard of the Acer Aspire 16 AI (A16-11M,
++	  Snapdragon X), connected over I2C: the mic-mute key and its LED,
++	  the Acer key, the "My Key" key, the mode key, the Fn lock and
++	  touchpad notifications of the embedded controller, and the fan
++	  mode as a platform profile.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called hid-acer-aspire-ai.
++
+ config HID_ACRUX
+ 	tristate "ACRUX game controller support"
+ 	help
+diff --git a/drivers/hid/Makefile b/drivers/hid/Makefile
+index 48a985d..68aecba 100644
+--- a/drivers/hid/Makefile
++++ b/drivers/hid/Makefile
+@@ -26,6 +26,7 @@ hid-wiimote-$(CONFIG_DEBUG_FS)	+= hid-wiimote-debug.o
+ 
+ obj-$(CONFIG_HID_A4TECH)	+= hid-a4tech.o
+ obj-$(CONFIG_HID_ACCUTOUCH)	+= hid-accutouch.o
++obj-$(CONFIG_HID_ACER_ASPIRE_AI)	+= hid-acer-aspire-ai.o
+ obj-$(CONFIG_HID_ALPS)		+= hid-alps.o
+ obj-$(CONFIG_HID_ACRUX)		+= hid-axff.o
+ obj-$(CONFIG_HID_APPLE)		+= hid-apple.o
+diff --git a/drivers/hid/hid-acer-aspire-ai.c b/drivers/hid/hid-acer-aspire-ai.c
+new file mode 100644
+index 0000000..218a4bd
+--- /dev/null
++++ b/drivers/hid/hid-acer-aspire-ai.c
+@@ -0,0 +1,627 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * HID driver for the keyboard of the Acer Aspire 16 AI (A16-11M, Snapdragon X)
++ *
++ * The keyboard controller shows up as two HID-over-I2C devices that share
++ * VID:PID 1025:174B:
++ *
++ * - The keyboard itself. Its vendor report 8 declares a single input bit,
++ *   but Fn+F4 sets bit 3, so the mic-mute key is lost. The same report has
++ *   an output bit for the mic-mute LED (LED page, System Microphone Mute),
++ *   which only reacts to SET_REPORT on the control channel.
++ *
++ * - A vendor device next to the embedded controller. It sends the Acer key,
++ *   the "My Key" (user sensing) key, the mode key and notifications for
++ *   things the EC handles itself (Fn lock, touchpad on/off) as 16-bit codes
++ *   in input reports 4 and 6. Its feature report 0xa0 is a command channel
++ *   to the EC; the driver uses it for the fan mode (platform_profile).
++ */
++
++#include <linux/bits.h>
++#include <linux/device.h>
++#include <linux/hid.h>
++#include <linux/input.h>
++#include <linux/input/sparse-keymap.h>
++#include <linux/leds.h>
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_profile.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "hid-ids.h"
++
++/* Keyboard device: vendor report with the mic-mute key and LED */
++#define ACER_KBD_REPORT_ID	0x08
++#define ACER_KBD_USAGE_PAGE	0xff010000
++#define ACER_KBD_MICMUTE_BIT	3
++#define ACER_KBD_LED_MICMUTE	BIT(0)
++
++/* Vendor device: hotkey reports */
++#define ACER_VND_REPORT_HOTKEY	0x04	/* page 0x88, usage 1 */
++#define ACER_VND_REPORT_MYKEY	0x06	/* page 0xffac, usage 1 */
++#define ACER_VND_MYKEY_PRESSED	BIT(15)
++
++/*
++ * Vendor device: EC commands through feature report 0xa0 (65 bytes with the
++ * ID). Request: a0 00 a0 <class> <sub> <op> 00 <arg> <arg2>; the reply,
++ * fetched with GET_REPORT about 30 ms later, has 00 e0 in bytes 1-2 and
++ * echoes class and sub in bytes 3-4.
++ */
++#define ACER_EC_REPORT_ID	0xa0
++#define ACER_EC_REPORT_SIZE	65
++#define ACER_EC_REPLY_DELAY_MS	30
++#define ACER_EC_STATUS_OK	0xe0
++
++/* Class 4: fan mode, called "system usage mode" by Acer */
++#define ACER_EC_CLASS_FAN	0x04
++#define ACER_EC_OP_SET		0x01
++#define ACER_EC_OP_GET		0x02
++#define ACER_EC_GET_CAPS	0x00	/* reply byte 7: modes besides Normal */
++#define ACER_EC_GET_MODE	0x02	/* reply byte 6: current mode */
++
++#define ACER_EC_CAP_SILENT	BIT(1)
++#define ACER_EC_CAP_PERFORMANCE	BIT(2)
++#define ACER_EC_CAP_TURBO	BIT(3)
++
++enum acer_ec_fan_mode {
++	ACER_EC_MODE_NORMAL = 0,
++	ACER_EC_MODE_SILENT = 2,
++	ACER_EC_MODE_PERFORMANCE = 3,
++	ACER_EC_MODE_TURBO = 4,
++};
++
++/* Scan codes for the sparse keymap: report ID << 16 | 16-bit code */
++#define ACER_SCANCODE(id, code)	(((id) << 16) | (code))
++
++enum acer_aai_kind {
++	ACER_AAI_KEYBOARD,
++	ACER_AAI_VENDOR,
++};
++
++struct acer_aai {
++	struct hid_device *hdev;
++	enum acer_aai_kind kind;
++
++	/* Keyboard device */
++	struct led_classdev micmute_led;
++	struct mutex led_lock;		/* serialises SET_REPORT */
++	bool micmute_on;
++
++	/* Vendor device */
++	struct input_dev *input;
++	struct device *ppdev;
++	struct mutex ec_lock;		/* one EC command at a time */
++	u8 fan_caps;
++	int fan_mode_set;		/* last mode set, or -1 */
++};
++
++static const struct key_entry acer_aai_keymap[] = {
++	/* Acer key: one report per press, no release */
++	{ KE_KEY, ACER_SCANCODE(ACER_VND_REPORT_HOTKEY, 0xff81), { KEY_PROG1 } },
++	/*
++	 * Fn+Esc: the EC toggles Fn lock itself and reports the new state.
++	 * Acer's service shows OSD 4 for 0xff86 and OSD 5 for 0xff83; which
++	 * of the two means "locked" is not known.
++	 */
++	{ KE_KEY, ACER_SCANCODE(ACER_VND_REPORT_HOTKEY, 0xff83), { KEY_FN_ESC } },
++	{ KE_KEY, ACER_SCANCODE(ACER_VND_REPORT_HOTKEY, 0xff86), { KEY_FN_ESC } },
++	/* Touchpad switched by the EC (notification only; 0xff79 is "off" here) */
++	{ KE_KEY, ACER_SCANCODE(ACER_VND_REPORT_HOTKEY, 0xff77), { KEY_TOUCHPAD_OFF } },
++	{ KE_KEY, ACER_SCANCODE(ACER_VND_REPORT_HOTKEY, 0xff79), { KEY_TOUCHPAD_OFF } },
++	{ KE_KEY, ACER_SCANCODE(ACER_VND_REPORT_HOTKEY, 0xff78), { KEY_TOUCHPAD_ON } },
++	/* Touchpad key, for the host to act on */
++	{ KE_KEY, ACER_SCANCODE(ACER_VND_REPORT_HOTKEY, 0xff80), { KEY_TOUCHPAD_TOGGLE } },
++	/*
++	 * Mode (system usage) key: Acer's service cycles the fan modes on
++	 * Windows. Here it is only a key; userspace picks the platform profile.
++	 */
++	{ KE_KEY, ACER_SCANCODE(ACER_VND_REPORT_HOTKEY, 0xff85), { KEY_PERFORMANCE } },
++	/* "My Key" (user sensing): press 0xff01, release 0x7f01 */
++	{ KE_KEY, ACER_SCANCODE(ACER_VND_REPORT_MYKEY, 0x7f01), { KEY_PROG2 } },
++	{ KE_END }
++};
++
++/*
++ * Report 8 of the keyboard, input part: one bit with usage ff01:00a9 and
++ * seven constant bits. Declare four variable bits instead (the usage is
++ * repeated) and three constant ones, so that bit 3 reaches input_mapping.
++ */
++static const u8 acer_kbd_rdesc_orig[] = {
++	0x85, 0x08,		/* Report ID (8)		*/
++	0x09, 0xa9,		/* Usage (0xa9)			*/
++	0x15, 0x00,		/* Logical Minimum (0)		*/
++	0x25, 0x01,		/* Logical Maximum (1)		*/
++	0x75, 0x01,		/* Report Size (1)		*/
++	0x95, 0x01,		/* Report Count (1)		*/
++	0x81, 0x02,		/* Input (Data,Var,Abs)		*/
++	0x75, 0x07,		/* Report Size (7)		*/
++	0x81, 0x03,		/* Input (Cnst,Var,Abs)		*/
++};
++
++#define ACER_KBD_RDESC_COUNT_OFS	11	/* Report Count (1) -> (4) */
++#define ACER_KBD_RDESC_PAD_OFS		15	/* Report Size (7) -> (3) */
++
++static const u8 *acer_aai_report_fixup(struct hid_device *hdev, u8 *rdesc,
++				       unsigned int *rsize)
++{
++	unsigned int i;
++	u8 *p;
++
++	for (i = 0; i + sizeof(acer_kbd_rdesc_orig) <= *rsize; i++) {
++		p = rdesc + i;
++		if (memcmp(p, acer_kbd_rdesc_orig, sizeof(acer_kbd_rdesc_orig)))
++			continue;
++
++		hid_info(hdev, "fixing up mic-mute key in report descriptor\n");
++		p[ACER_KBD_RDESC_COUNT_OFS] = ACER_KBD_MICMUTE_BIT + 1;
++		p[ACER_KBD_RDESC_PAD_OFS] = 7 - ACER_KBD_MICMUTE_BIT;
++		break;
++	}
++
++	return rdesc;
++}
++
++static int acer_aai_input_mapping(struct hid_device *hdev,
++				  struct hid_input *hi, struct hid_field *field,
++				  struct hid_usage *usage,
++				  unsigned long **bit, int *max)
++{
++	if (field->report->id != ACER_KBD_REPORT_ID ||
++	    field->report->type != HID_INPUT_REPORT ||
++	    (usage->hid & HID_USAGE_PAGE) != ACER_KBD_USAGE_PAGE)
++		return 0;
++
++	switch (usage->usage_index) {
++	case 0:
++		return 0;	/* bit 0: as before */
++	case ACER_KBD_MICMUTE_BIT:
++		hid_map_usage_clear(hi, usage, bit, max, EV_KEY, KEY_MICMUTE);
++		return 1;
++	default:
++		return -1;	/* bits 1 and 2: unused */
++	}
++}
++
++static struct hid_report *acer_aai_find_report(struct hid_device *hdev,
++					       enum hid_report_type type,
++					       unsigned int id)
++{
++	return hdev->report_enum[type].report_id_hash[id];
++}
++
++/* Keyboard device: mic-mute LED */
++
++static int acer_aai_set_micmute(struct acer_aai *aai, bool on)
++{
++	u8 *buf;
++	int ret;
++
++	buf = kmalloc(2, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	buf[0] = ACER_KBD_REPORT_ID;
++	buf[1] = on ? ACER_KBD_LED_MICMUTE : 0;
++
++	guard(mutex)(&aai->led_lock);
++	ret = hid_hw_raw_request(aai->hdev, ACER_KBD_REPORT_ID, buf, 2,
++				 HID_OUTPUT_REPORT, HID_REQ_SET_REPORT);
++	kfree(buf);
++	if (ret < 0)
++		return ret;
++
++	aai->micmute_on = on;
++	return 0;
++}
++
++static int acer_aai_micmute_led_set(struct led_classdev *led_cdev,
++				    enum led_brightness brightness)
++{
++	struct acer_aai *aai = container_of(led_cdev, struct acer_aai,
++					    micmute_led);
++
++	return acer_aai_set_micmute(aai, brightness != LED_OFF);
++}
++
++static int acer_aai_probe_keyboard(struct acer_aai *aai)
++{
++	struct hid_device *hdev = aai->hdev;
++	int ret;
++
++	ret = devm_mutex_init(&hdev->dev, &aai->led_lock);
++	if (ret)
++		return ret;
++
++	aai->micmute_led.name = "platform::micmute";
++	aai->micmute_led.default_trigger = "audio-micmute";
++	aai->micmute_led.max_brightness = 1;
++	aai->micmute_led.brightness_set_blocking = acer_aai_micmute_led_set;
++	aai->micmute_led.flags = LED_HW_PLUGGABLE;
++
++	ret = led_classdev_register(&hdev->dev, &aai->micmute_led);
++	if (ret)
++		hid_err(hdev, "failed to register mic-mute LED: %d\n", ret);
++
++	return ret;
++}
++
++/* Vendor device: EC commands and fan mode */
++
++static int acer_ec_command(struct acer_aai *aai, u8 class, u8 op, u8 arg,
++			   u8 arg2, u8 *reply, size_t reply_len)
++{
++	struct hid_device *hdev = aai->hdev;
++	u8 *buf;
++	int ret;
++
++	buf = kzalloc(ACER_EC_REPORT_SIZE, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	buf[0] = ACER_EC_REPORT_ID;
++	buf[2] = ACER_EC_REPORT_ID;
++	buf[3] = class;
++	buf[5] = op;
++	buf[7] = arg;
++	buf[8] = arg2;
++
++	guard(mutex)(&aai->ec_lock);
++
++	ret = hid_hw_raw_request(hdev, ACER_EC_REPORT_ID, buf,
++				 ACER_EC_REPORT_SIZE, HID_FEATURE_REPORT,
++				 HID_REQ_SET_REPORT);
++	if (ret < 0)
++		goto out;
++
++	msleep(ACER_EC_REPLY_DELAY_MS);
++
++	memset(buf, 0, ACER_EC_REPORT_SIZE);
++	buf[0] = ACER_EC_REPORT_ID;
++	ret = hid_hw_raw_request(hdev, ACER_EC_REPORT_ID, buf,
++				 ACER_EC_REPORT_SIZE, HID_FEATURE_REPORT,
++				 HID_REQ_GET_REPORT);
++	if (ret < 0)
++		goto out;
++
++	if (ret < 9 || buf[0] != ACER_EC_REPORT_ID || buf[1] != 0 ||
++	    buf[2] != ACER_EC_STATUS_OK || buf[3] != class || buf[4] != 0) {
++		hid_dbg(hdev, "EC command %02x/%02x failed: %*ph\n", class, op,
++			min(ret, 9), buf);
++		ret = -EIO;
++		goto out;
++	}
++
++	memcpy(reply, buf, min_t(size_t, reply_len, ACER_EC_REPORT_SIZE));
++	ret = 0;
++out:
++	kfree(buf);
++	return ret;
++}
++
++static int acer_ec_get_fan_mode(struct acer_aai *aai)
++{
++	u8 reply[9];
++	int ret;
++
++	ret = acer_ec_command(aai, ACER_EC_CLASS_FAN, ACER_EC_OP_GET, 0,
++			      ACER_EC_GET_MODE, reply, sizeof(reply));
++
++	return ret ? ret : reply[6];
++}
++
++static int acer_ec_set_fan_mode(struct acer_aai *aai, u8 mode)
++{
++	u8 reply[9];
++	int ret;
++
++	ret = acer_ec_command(aai, ACER_EC_CLASS_FAN, ACER_EC_OP_SET, mode, 0,
++			      reply, sizeof(reply));
++	if (!ret)
++		aai->fan_mode_set = mode;
++
++	return ret;
++}
++
++static int acer_aai_profile_get(struct device *dev,
++				enum platform_profile_option *profile)
++{
++	struct acer_aai *aai = dev_get_drvdata(dev);
++	int mode;
++
++	mode = acer_ec_get_fan_mode(aai);
++	if (mode < 0)
++		return mode;
++
++	switch (mode) {
++	case ACER_EC_MODE_SILENT:
++		*profile = PLATFORM_PROFILE_QUIET;
++		break;
++	case ACER_EC_MODE_NORMAL:
++		*profile = PLATFORM_PROFILE_BALANCED;
++		break;
++	case ACER_EC_MODE_PERFORMANCE:
++		*profile = PLATFORM_PROFILE_PERFORMANCE;
++		break;
++	case ACER_EC_MODE_TURBO:
++		*profile = PLATFORM_PROFILE_MAX_POWER;
++		break;
++	default:
++		*profile = PLATFORM_PROFILE_CUSTOM;
++		break;
++	}
++
++	return 0;
++}
++
++static int acer_aai_profile_set(struct device *dev,
++				enum platform_profile_option profile)
++{
++	struct acer_aai *aai = dev_get_drvdata(dev);
++	u8 mode;
++
++	switch (profile) {
++	case PLATFORM_PROFILE_QUIET:
++		mode = ACER_EC_MODE_SILENT;
++		break;
++	case PLATFORM_PROFILE_BALANCED:
++		mode = ACER_EC_MODE_NORMAL;
++		break;
++	case PLATFORM_PROFILE_PERFORMANCE:
++		mode = ACER_EC_MODE_PERFORMANCE;
++		break;
++	case PLATFORM_PROFILE_MAX_POWER:
++		mode = ACER_EC_MODE_TURBO;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	return acer_ec_set_fan_mode(aai, mode);
++}
++
++static int acer_aai_profile_probe(void *drvdata, unsigned long *choices)
++{
++	struct acer_aai *aai = drvdata;
++
++	__set_bit(PLATFORM_PROFILE_BALANCED, choices);
++	if (aai->fan_caps & ACER_EC_CAP_SILENT)
++		__set_bit(PLATFORM_PROFILE_QUIET, choices);
++	if (aai->fan_caps & ACER_EC_CAP_PERFORMANCE)
++		__set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
++	if (aai->fan_caps & ACER_EC_CAP_TURBO)
++		__set_bit(PLATFORM_PROFILE_MAX_POWER, choices);
++
++	return 0;
++}
++
++static const struct platform_profile_ops acer_aai_profile_ops = {
++	.probe = acer_aai_profile_probe,
++	.profile_get = acer_aai_profile_get,
++	.profile_set = acer_aai_profile_set,
++};
++
++/*
++ * The fan mode is optional: without it (EC command failed) the hotkeys
++ * still work.
++ */
++static void acer_aai_probe_profile(struct acer_aai *aai)
++{
++	struct hid_device *hdev = aai->hdev;
++	struct device *ppdev;
++	u8 reply[9];
++	int ret;
++
++	aai->fan_mode_set = -1;
++
++	ret = devm_mutex_init(&hdev->dev, &aai->ec_lock);
++	if (ret)
++		return;
++
++	ret = acer_ec_command(aai, ACER_EC_CLASS_FAN, ACER_EC_OP_GET, 0,
++			      ACER_EC_GET_CAPS, reply, sizeof(reply));
++	if (ret) {
++		hid_warn(hdev, "no fan mode support (EC query failed: %d)\n",
++			 ret);
++		return;
++	}
++	aai->fan_caps = reply[7];
++
++	ppdev = platform_profile_register(&hdev->dev, "acer-aspire-ai", aai,
++					  &acer_aai_profile_ops);
++	if (IS_ERR(ppdev)) {
++		hid_warn(hdev, "failed to register platform profile: %ld\n",
++			 PTR_ERR(ppdev));
++		return;
++	}
++
++	aai->ppdev = ppdev;
++}
++
++/* Vendor device: hotkeys */
++
++static int acer_aai_probe_vendor(struct acer_aai *aai)
++{
++	struct hid_device *hdev = aai->hdev;
++	struct input_dev *input;
++	int ret;
++
++	input = devm_input_allocate_device(&hdev->dev);
++	if (!input)
++		return -ENOMEM;
++
++	input->name = "Acer Aspire AI Hotkeys";
++	input->phys = hdev->phys;
++	input->uniq = hdev->uniq;
++	input->id.bustype = hdev->bus;
++	input->id.vendor = hdev->vendor;
++	input->id.product = hdev->product;
++	input->id.version = hdev->version;
++	input->dev.parent = &hdev->dev;
++
++	ret = sparse_keymap_setup(input, acer_aai_keymap, NULL);
++	if (ret)
++		return ret;
++
++	ret = input_register_device(input);
++	if (ret)
++		return ret;
++
++	aai->input = input;
++
++	acer_aai_probe_profile(aai);
++	return 0;
++}
++
++static int acer_aai_raw_event(struct hid_device *hdev,
++			      struct hid_report *report, u8 *data, int size)
++{
++	struct acer_aai *aai = hid_get_drvdata(hdev);
++	unsigned int code;
++	bool pressed;
++
++	if (!aai || aai->kind != ACER_AAI_VENDOR || !aai->input || size < 3)
++		return 0;
++
++	code = data[1] | data[2] << 8;
++
++	switch (data[0]) {
++	case ACER_VND_REPORT_HOTKEY:
++		/* Only presses are reported */
++		if (sparse_keymap_report_event(aai->input,
++					       ACER_SCANCODE(data[0], code),
++					       1, true))
++			return 0;
++		break;
++	case ACER_VND_REPORT_MYKEY:
++		pressed = code & ACER_VND_MYKEY_PRESSED;
++		code &= ~ACER_VND_MYKEY_PRESSED;
++		if (sparse_keymap_report_event(aai->input,
++					       ACER_SCANCODE(data[0], code),
++					       pressed, false))
++			return 0;
++		break;
++	default:
++		return 0;
++	}
++
++	hid_dbg(hdev, "unknown hotkey: report %u code 0x%04x\n", data[0], code);
++	return 0;
++}
++
++static int acer_aai_probe(struct hid_device *hdev,
++			  const struct hid_device_id *id)
++{
++	struct acer_aai *aai;
++	int ret;
++
++	aai = devm_kzalloc(&hdev->dev, sizeof(*aai), GFP_KERNEL);
++	if (!aai)
++		return -ENOMEM;
++
++	aai->hdev = hdev;
++
++	ret = hid_parse(hdev);
++	if (ret) {
++		hid_err(hdev, "parse failed\n");
++		return ret;
++	}
++
++	/* Tell the two devices apart by their reports, not by bus address */
++	if (acer_aai_find_report(hdev, HID_OUTPUT_REPORT, ACER_KBD_REPORT_ID) &&
++	    acer_aai_find_report(hdev, HID_INPUT_REPORT, ACER_KBD_REPORT_ID)) {
++		aai->kind = ACER_AAI_KEYBOARD;
++	} else if (acer_aai_find_report(hdev, HID_INPUT_REPORT,
++					ACER_VND_REPORT_HOTKEY) &&
++		   acer_aai_find_report(hdev, HID_INPUT_REPORT,
++					ACER_VND_REPORT_MYKEY)) {
++		aai->kind = ACER_AAI_VENDOR;
++	} else {
++		/* Unknown interface: plain HID */
++		return hid_hw_start(hdev, HID_CONNECT_DEFAULT);
++	}
++
++	hid_set_drvdata(hdev, aai);
++
++	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
++	if (ret) {
++		hid_err(hdev, "hw start failed\n");
++		return ret;
++	}
++
++	if (aai->kind == ACER_AAI_KEYBOARD)
++		ret = acer_aai_probe_keyboard(aai);
++	else
++		ret = acer_aai_probe_vendor(aai);
++	if (ret)
++		goto err_stop;
++
++	return 0;
++
++err_stop:
++	hid_hw_stop(hdev);
++	return ret;
++}
++
++static int acer_aai_reset_resume(struct hid_device *hdev)
++{
++	struct acer_aai *aai = hid_get_drvdata(hdev);
++	int mode;
++
++	if (!aai)
++		return 0;
++
++	/* The controller forgets the LED state when it is powered off */
++	if (aai->kind == ACER_AAI_KEYBOARD && aai->micmute_on)
++		return acer_aai_set_micmute(aai, true);
++
++	/*
++	 * The EC is expected to keep the fan mode over suspend. Only if it
++	 * reads back different from what was last set here, set it again.
++	 */
++	if (aai->kind == ACER_AAI_VENDOR && aai->ppdev &&
++	    aai->fan_mode_set >= 0) {
++		mode = acer_ec_get_fan_mode(aai);
++		if (mode >= 0 && mode != aai->fan_mode_set) {
++			hid_info(hdev, "restoring fan mode %d (EC reports %d)\n",
++				 aai->fan_mode_set, mode);
++			return acer_ec_set_fan_mode(aai, aai->fan_mode_set);
++		}
++	}
++
++	return 0;
++}
++
++static void acer_aai_remove(struct hid_device *hdev)
++{
++	struct acer_aai *aai = hid_get_drvdata(hdev);
++
++	if (aai && aai->ppdev)
++		platform_profile_remove(aai->ppdev);
++	if (aai && aai->kind == ACER_AAI_KEYBOARD)
++		led_classdev_unregister(&aai->micmute_led);
++
++	hid_hw_stop(hdev);
++}
++
++static const struct hid_device_id acer_aai_devices[] = {
++	{ HID_I2C_DEVICE(I2C_VENDOR_ID_ACER, I2C_DEVICE_ID_ACER_ASPIRE_AI_KBD) },
++	{ }
++};
++MODULE_DEVICE_TABLE(hid, acer_aai_devices);
++
++static struct hid_driver acer_aai_driver = {
++	.name = "acer-aspire-ai",
++	.id_table = acer_aai_devices,
++	.probe = acer_aai_probe,
++	.remove = acer_aai_remove,
++	.report_fixup = acer_aai_report_fixup,
++	.input_mapping = acer_aai_input_mapping,
++	.raw_event = acer_aai_raw_event,
++	.reset_resume = pm_ptr(acer_aai_reset_resume),
++};
++module_hid_driver(acer_aai_driver);
++
++MODULE_DESCRIPTION("HID driver for the Acer Aspire 16 AI keyboard");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/hid/hid-ids.h b/drivers/hid/hid-ids.h
+index e571f52..c93b921 100644
+--- a/drivers/hid/hid-ids.h
++++ b/drivers/hid/hid-ids.h
+@@ -39,6 +39,9 @@
+ #define USB_DEVICE_ID_ACECAD_FLAIR	0x0004
+ #define USB_DEVICE_ID_ACECAD_302	0x0008
+ 
++#define I2C_VENDOR_ID_ACER		0x1025
++#define I2C_DEVICE_ID_ACER_ASPIRE_AI_KBD	0x174b
++
+ #define USB_VENDOR_ID_ACRUX		0x1a34
+ 
+ #define USB_VENDOR_ID_ACTIONSTAR	0x2101

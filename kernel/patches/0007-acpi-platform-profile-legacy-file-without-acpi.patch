@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] ACPI: platform_profile: keep the legacy file on device-tree systems
+
+On device-tree laptops ACPI is disabled, so only the class interface
+exists. power-profiles-daemon (0.30) reads only
+/sys/firmware/acpi/platform_profile, so desktops offer no profiles at
+all there. Create /sys/firmware/acpi when ACPI didn't, and put the legacy
+group in it, so these laptops behave like ACPI ones.
+
+---
+diff --git a/drivers/acpi/platform_profile.c b/drivers/acpi/platform_profile.c
+--- a/drivers/acpi/platform_profile.c
++++ b/drivers/acpi/platform_profile.c
+@@ -79,16 +79,23 @@
+  * acpi_kobj alone does not show whether the legacy interface is usable:
+  * if the ACPI bus fails to initialize, acpi_init() releases the kobject
+  * and disables ACPI but does not clear the pointer.
++ *
++ * Without ACPI, /sys/firmware/acpi is created here so that userspace that
++ * only knows the legacy file (power-profiles-daemon) works the same on
++ * device-tree laptops.
+  */
++static struct kobject *legacy_kobj;
++static bool legacy_kobj_own;
++
+ static bool platform_profile_legacy_available(void)
+ {
+-	return !acpi_disabled && acpi_kobj;
++	return legacy_kobj;
+ }
+ 
+ static void platform_profile_legacy_notify(void)
+ {
+ 	if (platform_profile_legacy_available())
+-		sysfs_notify(acpi_kobj, NULL, "platform_profile");
++		sysfs_notify(legacy_kobj, NULL, "platform_profile");
+ }
+ 
+ /**
+@@ -638,7 +645,7 @@
+ 	platform_profile_legacy_notify();
+ 
+ 	if (platform_profile_legacy_available()) {
+-		err = sysfs_update_group(acpi_kobj, &platform_profile_group);
++		err = sysfs_update_group(legacy_kobj, &platform_profile_group);
+ 		if (err)
+ 			goto cleanup_cur;
+ 	}
+@@ -681,7 +688,7 @@
+ 
+ 	platform_profile_legacy_notify();
+ 	if (platform_profile_legacy_available())
+-		sysfs_update_group(acpi_kobj, &platform_profile_group);
++		sysfs_update_group(legacy_kobj, &platform_profile_group);
+ }
+ EXPORT_SYMBOL_GPL(platform_profile_remove);
+ 
+@@ -733,20 +740,33 @@
+ 	if (err)
+ 		return err;
+ 
+-	if (!platform_profile_legacy_available())
+-		return 0;
++	if (!acpi_disabled && acpi_kobj) {
++		legacy_kobj = acpi_kobj;
++	} else {
++		legacy_kobj = kobject_create_and_add("acpi", firmware_kobj);
++		if (!legacy_kobj)
++			return 0;	/* class interface only */
++		legacy_kobj_own = true;
++	}
+ 
+-	err = sysfs_create_group(acpi_kobj, &platform_profile_group);
+-	if (err)
++	err = sysfs_create_group(legacy_kobj, &platform_profile_group);
++	if (err) {
++		if (legacy_kobj_own)
++			kobject_put(legacy_kobj);
++		legacy_kobj = NULL;
+ 		class_unregister(&platform_profile_class);
++	}
+ 
+ 	return err;
+ }
+ 
+ static void __exit platform_profile_exit(void)
+ {
+-	if (platform_profile_legacy_available())
+-		sysfs_remove_group(acpi_kobj, &platform_profile_group);
++	if (platform_profile_legacy_available()) {
++		sysfs_remove_group(legacy_kobj, &platform_profile_group);
++		if (legacy_kobj_own)
++			kobject_put(legacy_kobj);
++	}
+ 	class_unregister(&platform_profile_class);
+ }
+ module_init(platform_profile_init);

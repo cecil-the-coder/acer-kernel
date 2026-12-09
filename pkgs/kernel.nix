@@ -135,11 +135,13 @@ let
       sc -m EC_ACER_ASPIRE_AI
       # The webcam (kernel/patches/0004).
       sc -m VIDEO_OV05C10
+      # Keyboard extras: mic-mute key and LED, Acer hotkeys (kernel/patches/0006).
+      sc -m HID_ACER_ASPIRE_AI
       make ${lib.escapeShellArgs makeFlags} olddefconfig
       for o in DEVTMPFS CGROUPS SQUASHFS SQUASHFS_XZ SQUASHFS_ZSTD BLK_DEV_LOOP; do
         grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o lost" >&2; exit 1; }
       done
-      for o in AUTOFS_FS ISO9660_FS OVERLAY_FS VFAT_FS NLS_UTF8 EC_ACER_ASPIRE_AI VIDEO_OV05C10; do
+      for o in AUTOFS_FS ISO9660_FS OVERLAY_FS VFAT_FS NLS_UTF8 EC_ACER_ASPIRE_AI VIDEO_OV05C10 HID_ACER_ASPIRE_AI; do
         grep -qE "^CONFIG_$o=[ym]" .config || { echo "CONFIG_$o lost" >&2; exit 1; }
       done
       grep -q '^CONFIG_LOCALVERSION="${localVersion}"' .config
