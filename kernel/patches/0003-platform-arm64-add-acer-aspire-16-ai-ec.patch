@@ -1,7 +1,8 @@
 platform: arm64: add the Acer Aspire 16 AI embedded controller
 
 Sends the SoC temperature the EC needs to run the fan, reports the fan speed
-and announces system sleep, following Acer's ACPI tables.
+and announces system sleep, following Acer's ACPI tables. Like the keyboard's _PS0, it
+sets the EC's keyboard-ready bit, which the hotkeys and the mic-mute LED depend on.
 
 ---
 diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
@@ -40,10 +41,10 @@ index fe4c493..00b86cb 100644
  obj-$(CONFIG_EC_ASUS_PROART_PZ13) += asus-proart-pz13-ec.o
 diff --git a/drivers/platform/arm64/acer-aspire-ai-ec.c b/drivers/platform/arm64/acer-aspire-ai-ec.c
 new file mode 100644
-index 0000000..82a3cce
+index 0000000..0fc10b2
 --- /dev/null
 +++ b/drivers/platform/arm64/acer-aspire-ai-ec.c
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,408 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Embedded controller of the Acer Aspire 16 AI (A16-11M, Snapdragon X).
@@ -51,7 +52,9 @@ index 0000000..82a3cce
 + * A Compal design at i2c address 0x70. It runs the fan from a SoC temperature
 + * that the host has to send, and turns off the keyboard light and power LED
 + * when the host announces sleep. Both follow Acer's ACPI tables (I2C6 _DSM,
-+ * functions 1 and 2).
++ * functions 1 and 2). It also tells the EC that the keyboard is ready, as the
++ * keyboard's _PS0 (ECKB) does on every power-up; without that the EC ignores
++ * Fn+Esc, Fn+F10, Fn+F11 and the mic-mute LED.
 + */
 +
 +#include <linux/cleanup.h>
@@ -78,6 +81,8 @@ index 0000000..82a3cce
 +/* EC RAM */
 +#define ACER_EC_FAN_RPM_LO	0x9a
 +#define ACER_EC_FAN_RPM_HI	0x9b
++#define ACER_EC_KBD		0xa3	/* bit 7 is the AC adapter: change only bit 6 */
++#define ACER_EC_KBD_READY	BIT(6)	/* hotkeys, Fn lock, mic LED and backlight keys */
 +#define ACER_EC_SLEEP		0xa6	/* the EC clears the bits after the exit */
 +#define ACER_EC_SLEEP_ENTER	BIT(6)
 +#define ACER_EC_SLEEP_EXIT	BIT(7)
@@ -183,6 +188,10 @@ index 0000000..82a3cce
 +	ret = acer_ec_read(ec, ACER_EC_SLEEP);
 +	if (ret >= 0)
 +		ret = acer_ec_write(ec, ACER_EC_SLEEP, ret | ACER_EC_SLEEP_EXIT);
++	if (ret >= 0)
++		ret = acer_ec_read(ec, ACER_EC_KBD);
++	if (ret >= 0 && !(ret & ACER_EC_KBD_READY))
++		ret = acer_ec_write(ec, ACER_EC_KBD, ret | ACER_EC_KBD_READY);
 +	if (ret < 0)
 +		dev_warn_ratelimited(&ec->client->dev,
 +				     "failed to announce wake-up: %d\n", ret);
