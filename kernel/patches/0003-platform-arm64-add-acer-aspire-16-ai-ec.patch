@@ -40,10 +40,10 @@ index fe4c493..00b86cb 100644
  obj-$(CONFIG_EC_ASUS_PROART_PZ13) += asus-proart-pz13-ec.o
 diff --git a/drivers/platform/arm64/acer-aspire-ai-ec.c b/drivers/platform/arm64/acer-aspire-ai-ec.c
 new file mode 100644
-index 0000000..fb16a3e
+index 0000000..82a3cce
 --- /dev/null
 +++ b/drivers/platform/arm64/acer-aspire-ai-ec.c
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,400 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Embedded controller of the Acer Aspire 16 AI (A16-11M, Snapdragon X).
@@ -58,11 +58,13 @@ index 0000000..fb16a3e
 +#include <linux/delay.h>
 +#include <linux/hwmon.h>
 +#include <linux/i2c.h>
++#include <linux/ktime.h>
 +#include <linux/minmax.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/pm.h>
 +#include <linux/string.h>
++#include <linux/sysfs.h>
 +#include <linux/thermal.h>
 +#include <linux/workqueue.h>
 +
@@ -117,6 +119,7 @@ index 0000000..fb16a3e
 +	struct delayed_work work;
 +	bool fan_on;
 +	bool exit_pending;	/* the EC still has to hear that we are awake */
++	ktime_t last_sent;	/* when the EC last took a temperature */
 +};
 +
 +static int acer_ec_write(struct acer_ec *ec, u8 addr, u8 val)
@@ -245,9 +248,31 @@ index 0000000..fb16a3e
 +	if (ret < 0)
 +		dev_warn_ratelimited(&ec->client->dev,
 +				     "failed to send the temperature: %d\n", ret);
++	else
++		WRITE_ONCE(ec->last_sent, ktime_get());
 +
 +	queue_delayed_work(ec->wq, &ec->work, ACER_EC_INTERVAL);
 +}
++
++/*
++ * Milliseconds since the EC last took a temperature, not counting sleep. For a
++ * watchdog in user space, so it must not wait for the lock.
++ */
++static ssize_t temp_age_ms_show(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct acer_ec *ec = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%lld\n",
++			  ktime_ms_delta(ktime_get(), READ_ONCE(ec->last_sent)));
++}
++static DEVICE_ATTR_RO(temp_age_ms);
++
++static struct attribute *acer_ec_attrs[] = {
++	&dev_attr_temp_age_ms.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(acer_ec);
 +
 +static umode_t acer_ec_hwmon_is_visible(const void *data, enum hwmon_sensor_types type,
 +					u32 attr, int channel)
@@ -336,6 +361,7 @@ index 0000000..fb16a3e
 +	 */
 +	dev_info(dev, "EC sleep flags at probe: %#04x\n", ret);
 +	ec->exit_pending = true;
++	ec->last_sent = ktime_get();
 +
 +	ec->wq = alloc_ordered_workqueue("acer_ec", WQ_MEM_RECLAIM | WQ_HIGHPRI);
 +	if (!ec->wq)
@@ -408,6 +434,7 @@ index 0000000..fb16a3e
 +	.driver = {
 +		.name = "acer-aspire-ai-ec",
 +		.of_match_table = acer_ec_of_match,
++		.dev_groups = acer_ec_groups,
 +		.pm = pm_sleep_ptr(&acer_ec_pm_ops),
 +	},
 +	.probe = acer_ec_probe,
