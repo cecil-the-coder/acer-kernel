@@ -62,6 +62,10 @@ jobs:
         if: always()
         continue-on-error: true
         run: |
+          # A cancelled build keeps compiling in the Nix daemon's build users; stop them so
+          # the cache doesn't change while it is packed.
+          for u in $(getent passwd | cut -d: -f1 | grep '^nixbld'); do sudo pkill -9 -u "$u" || true; done
+          sleep 3
           sudo env CCACHE_DIR=/var/cache/ccache "$(nix build --no-link --print-out-paths --inputs-from . "nixpkgs#ccache^out")/bin/ccache" -M 4G -c -s
           sudo chmod -R a+rX /var/cache/ccache
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
