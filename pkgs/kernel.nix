@@ -137,6 +137,8 @@ let
       sc -m VIDEO_OV05C10
       # Keyboard extras: mic-mute key and LED, Acer hotkeys (kernel/patches/0006).
       sc -m HID_ACER_ASPIRE_AI
+      # Kernel log kept across a hardware reset (modules/acer-pstore.nix: ramoops in RAM).
+      sc -e PSTORE_CONSOLE
       # Verifiable module signatures (kernel-build/secureboot/PLAN.md, part 1). nixpkgs signs
       # modules with kmodigest (common-flags.nix: cmd_sign): one key-less certificate per module,
       # which the kernel only trusts once inserted into the image (postInstall below). So: no
