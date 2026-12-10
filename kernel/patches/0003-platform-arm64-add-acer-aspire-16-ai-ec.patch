@@ -4,6 +4,7 @@ Sends the SoC temperature the EC needs to run the fan, reports the fan speed
 and announces system sleep, following Acer's ACPI tables. Like the keyboard's _PS0, it
 sets the EC's keyboard-ready bit, which the hotkeys and the mic-mute LED depend on,
 and clears it again before sleep, at shutdown and on removal, as Windows does.
+Hibernation stops and restarts the feed but does not announce sleep to the EC.
 
 ---
 diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
@@ -42,10 +43,10 @@ index fe4c493..00b86cb 100644
  obj-$(CONFIG_EC_ASUS_PROART_PZ13) += asus-proart-pz13-ec.o
 diff --git a/drivers/platform/arm64/acer-aspire-ai-ec.c b/drivers/platform/arm64/acer-aspire-ai-ec.c
 new file mode 100644
-index 0000000..cd1b940
+index 0000000..2638225
 --- /dev/null
 +++ b/drivers/platform/arm64/acer-aspire-ai-ec.c
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,468 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Embedded controller of the Acer Aspire 16 AI (A16-11M, Snapdragon X).
@@ -454,7 +455,45 @@ index 0000000..cd1b940
 +	return 0;
 +}
 +
-+static DEFINE_SIMPLE_DEV_PM_OPS(acer_ec_pm_ops, acer_ec_suspend, acer_ec_resume);
++/*
++ * Hibernation is not a sleep for the EC: the system keeps running while the
++ * image is written and then powers off. Announcing sleep there (as the
++ * suspend callbacks do) left the EC in its sleep state across the power
++ * cycle, where it turns typed keys into power button presses at the next
++ * boot. So: freeze stops the feed (the EC keeps the last temperature for the
++ * few seconds of the snapshot), thaw resumes it for the image write,
++ * poweroff does what shutdown does, and restore announces the wake-up again.
++ */
++static int acer_ec_freeze(struct device *dev)
++{
++	struct acer_ec *ec = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&ec->work);
++	return 0;
++}
++
++static int acer_ec_thaw(struct device *dev)
++{
++	struct acer_ec *ec = dev_get_drvdata(dev);
++
++	queue_delayed_work(ec->wq, &ec->work, 0);
++	return 0;
++}
++
++static int acer_ec_poweroff(struct device *dev)
++{
++	acer_ec_stop(dev_get_drvdata(dev));
++	return 0;
++}
++
++static const struct dev_pm_ops acer_ec_pm_ops = {
++	.suspend = acer_ec_suspend,
++	.resume = acer_ec_resume,
++	.freeze = acer_ec_freeze,
++	.thaw = acer_ec_thaw,
++	.poweroff = acer_ec_poweroff,
++	.restore = acer_ec_resume,
++};
 +
 +static const struct of_device_id acer_ec_of_match[] = {
 +	{ .compatible = "acer,aspire-a16-11m-ec" },
