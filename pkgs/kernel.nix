@@ -249,6 +249,10 @@ in
         (cd "$cerDir" && sed 's/$/.cer/' modules.order | xargs -d'\n' cat) > "$NIX_BUILD_TOP/modules.cer"
         echo "inserting $(wc -c < "$NIX_BUILD_TOP/modules.cer") bytes of module certificates"
         "$buildRoot/scripts/insert-sys-cert" -b "$buildRoot/vmlinux" -c "$NIX_BUILD_TOP/modules.cer"
+        # make treats vmlinux as unchanged (--assume-old), so it would keep the Image built
+        # before the insertion: remove the image files so they are made from the new vmlinux.
+        rm -f "$buildRoot"/arch/arm64/boot/Image "$buildRoot"/arch/arm64/boot/Image.* \
+              "$buildRoot"/arch/arm64/boot/vmlinuz*
         make "''${makeFlags[@]}" 'MAKE=$(MAKE_COMMAND) --assume-old=vmlinux' vmlinuz.efi
         cp -f "$buildRoot/arch/arm64/boot/vmlinuz.efi" "$out/vmlinuz.efi"
       fi

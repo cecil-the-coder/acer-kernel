@@ -2,7 +2,8 @@ platform: arm64: add the Acer Aspire 16 AI embedded controller
 
 Sends the SoC temperature the EC needs to run the fan, reports the fan speed
 and announces system sleep, following Acer's ACPI tables. Like the keyboard's _PS0, it
-sets the EC's keyboard-ready bit, which the hotkeys and the mic-mute LED depend on.
+sets the EC's keyboard-ready bit, which the hotkeys and the mic-mute LED depend on,
+and clears it again before sleep, at shutdown and on removal, as Windows does.
 
 ---
 diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
@@ -41,10 +42,10 @@ index fe4c493..00b86cb 100644
  obj-$(CONFIG_EC_ASUS_PROART_PZ13) += asus-proart-pz13-ec.o
 diff --git a/drivers/platform/arm64/acer-aspire-ai-ec.c b/drivers/platform/arm64/acer-aspire-ai-ec.c
 new file mode 100644
-index 0000000..0fc10b2
+index 0000000..cd1b940
 --- /dev/null
 +++ b/drivers/platform/arm64/acer-aspire-ai-ec.c
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,430 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Embedded controller of the Acer Aspire 16 AI (A16-11M, Snapdragon X).
@@ -326,12 +327,33 @@ index 0000000..0fc10b2
 +	.info = acer_ec_hwmon_info,
 +};
 +
++/*
++ * Take back the keyboard-ready bit, as Windows does before every sleep,
++ * shutdown and restart (FECI _DSM 0x15 "SCI EC disable", from the PEP's
++ * D0 exit). While it is set the EC only passes on a held power button; a
++ * quick press then still wakes the laptop and works at the next boot.
++ * Called with ec->lock held.
++ */
++static void acer_ec_release_kbd(struct acer_ec *ec)
++{
++	int ret;
++
++	ret = acer_ec_read(ec, ACER_EC_KBD);
++	if (ret >= 0 && (ret & ACER_EC_KBD_READY))
++		ret = acer_ec_write(ec, ACER_EC_KBD, ret & ~ACER_EC_KBD_READY);
++	if (ret < 0)
++		dev_warn(&ec->client->dev, "failed to release the keyboard: %d\n", ret);
++}
++
 +/* The EC goes on with the last temperature, which is at most a second old. */
 +static void acer_ec_stop(void *data)
 +{
 +	struct acer_ec *ec = data;
 +
 +	cancel_delayed_work_sync(&ec->work);
++
++	guard(mutex)(&ec->lock);
++	acer_ec_release_kbd(ec);
 +}
 +
 +static void acer_ec_destroy_wq(void *data)
@@ -408,6 +430,7 @@ index 0000000..0fc10b2
 +
 +	guard(mutex)(&ec->lock);
 +
++	acer_ec_release_kbd(ec);
 +	ret = acer_ec_read(ec, ACER_EC_SLEEP);
 +	if (ret >= 0)
 +		ret = acer_ec_write(ec, ACER_EC_SLEEP, ret | ACER_EC_SLEEP_ENTER);
