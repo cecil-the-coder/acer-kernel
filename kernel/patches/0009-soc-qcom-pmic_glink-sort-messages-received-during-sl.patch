@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cecil <cecilthecoder@proton.me>
+Date: Wed, 9 Dec 2026 17:21:49 -0700
+Subject: [PATCH 09/10] soc: qcom: pmic_glink: sort messages received during
+ sleep, dark wakes
+
+The GLINK interrupt is not suspended, so every PMIC GLINK message wakes
+the SoC from deep sleep, and the kernel then resumes everything, though
+most of the messages are battery status news. No wakeup interrupt is
+recorded for them.
+
+With the new dark_wake parameter set, messages that arrive while the
+devices are suspended (noirq suspend to noirq resume) are sorted by
+their clients:
+
+- PMIC_GLINK_WAKE_RESUME (the default for clients without a classifier,
+  and for messages no client claims): a wakeup event, through
+  pm_system_wakeup(), so it also ends suspend-to-idle or aborts a suspend
+  in its noirq phase;
+- PMIC_GLINK_WAKE_QUIET: status news; counted, and suspend-to-idle is
+  kicked so that its loop runs the check;
+- PMIC_GLINK_WAKE_NONE: replies and the like.
+
+pmic_glink installs a dark-wake check: after a wakeup that brought only
+QUIET messages, it asks the clients' checks (which may talk to the
+remote) and puts the system back to sleep if none objects. Every verdict
+is logged, and dark_wakes counts the wakeups slept through.
+
+Off by default (dark_wake=0): nothing changes until it is set.
+---
+ drivers/soc/qcom/pmic_glink.c       | 169 +++++++++++++++++++++++++++-
+ include/linux/soc/qcom/pmic_glink.h |  17 +++
+ 2 files changed, 184 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+index 73f19f8..faa9501 100644
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -9,14 +9,33 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/rpmsg.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/pdr.h>
+ #include <linux/soc/qcom/pmic_glink.h>
+ #include <linux/spinlock.h>
++#include <linux/suspend.h>
+ 
+ #define PMIC_GLINK_SEND_TIMEOUT (5 * HZ)
+ 
++/*
++ * Dark wakes: the remote wakes the SoC from system sleep with any message, as
++ * the GLINK interrupt is not suspended, and most of them are only battery
++ * status news. With dark_wake set, messages received while the devices are
++ * suspended are sorted by their clients: events that need user space (a
++ * charger or USB-C change) wake the system up as wakeup events, and after a
++ * wakeup that brought only battery status news the system goes back to sleep
++ * without resuming devices, once the clients' checks agree.
++ */
++static bool dark_wake;
++module_param(dark_wake, bool, 0644);
++MODULE_PARM_DESC(dark_wake, "Go back to sleep after wakeups that only bring battery status news");
++
++static unsigned int dark_wakes;
++module_param(dark_wakes, uint, 0444);
++MODULE_PARM_DESC(dark_wakes, "Number of times the system went back to sleep after such a wakeup");
++
+ enum {
+ 	PMIC_GLINK_CLIENT_BATT = 0,
+ 	PMIC_GLINK_CLIENT_ALTMODE,
+@@ -51,6 +70,14 @@ struct pmic_glink {
+ 	/* serializing clients list updates */
+ 	spinlock_t client_lock;
+ 	struct list_head clients;
++
++	/* set from the noirq suspend to the noirq resume of devices */
++	bool sleeping;
++	atomic_t num_quiet;
++	atomic_t num_resume;
++	u32 resume_owner;
++	u32 resume_opcode;
++	bool dark_wake_registered;
+ };
+ 
+ static struct pmic_glink *__pmic_glink;
+@@ -78,6 +105,8 @@ struct pmic_glink_client {
+ 
+ 	void (*cb)(const void *data, size_t len, void *priv);
+ 	void (*pdr_notify)(void *priv, int state);
++	enum pmic_glink_wake (*classify)(const void *data, size_t len, void *priv);
++	bool (*check)(void *priv);
+ 	void *priv;
+ };
+ 
+@@ -118,6 +147,25 @@ struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
+ }
+ EXPORT_SYMBOL_GPL(devm_pmic_glink_client_alloc);
+ 
++/**
++ * pmic_glink_client_set_dark_wake() - sort the messages received during sleep
++ * @client:	client from devm_pmic_glink_client_alloc(), not registered yet
++ * @classify:	called in atomic context with each message for the client that
++ *		arrives while devices are suspended; without it, every such
++ *		message is PMIC_GLINK_WAKE_RESUME
++ * @check:	called in process context, with devices suspended, after a
++ *		wakeup that brought PMIC_GLINK_WAKE_QUIET messages only; may
++ *		talk to the remote; returns true if the system must resume
++ */
++void pmic_glink_client_set_dark_wake(struct pmic_glink_client *client,
++				     enum pmic_glink_wake (*classify)(const void *, size_t, void *),
++				     bool (*check)(void *))
++{
++	client->classify = classify;
++	client->check = check;
++}
++EXPORT_SYMBOL_GPL(pmic_glink_client_set_dark_wake);
++
+ void pmic_glink_client_register(struct pmic_glink_client *client)
+ {
+ 	struct pmic_glink *pg = client->pg;
+@@ -170,7 +218,10 @@ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 	struct pmic_glink_client *client;
+ 	struct pmic_glink_hdr *hdr;
+ 	struct pmic_glink *pg = dev_get_drvdata(&rpdev->dev);
++	enum pmic_glink_wake wake = PMIC_GLINK_WAKE_NONE;
++	bool matched = false;
+ 	unsigned long flags;
++	bool sleeping;
+ 
+ 	if (len < sizeof(*hdr)) {
+ 		dev_warn(pg->dev, "ignoring truncated message\n");
+@@ -178,17 +229,121 @@ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 	}
+ 
+ 	hdr = data;
++	sleeping = READ_ONCE(pg->sleeping);
+ 
+ 	spin_lock_irqsave(&pg->client_lock, flags);
+ 	list_for_each_entry(client, &pg->clients, node) {
+-		if (client->id == le32_to_cpu(hdr->owner))
+-			client->cb(data, len, client->priv);
++		if (client->id != le32_to_cpu(hdr->owner))
++			continue;
++
++		/* Sort before the callback, which may act on the message */
++		if (sleeping) {
++			matched = true;
++			wake = max(wake, client->classify ?
++				   client->classify(data, len, client->priv) :
++				   PMIC_GLINK_WAKE_RESUME);
++		}
++
++		client->cb(data, len, client->priv);
+ 	}
+ 	spin_unlock_irqrestore(&pg->client_lock, flags);
+ 
++	if (!sleeping)
++		return 0;
++
++	/* A message nobody claims might matter: don't sleep through it */
++	if (!matched)
++		wake = PMIC_GLINK_WAKE_RESUME;
++
++	switch (wake) {
++	case PMIC_GLINK_WAKE_RESUME:
++		WRITE_ONCE(pg->resume_owner, le32_to_cpu(hdr->owner));
++		WRITE_ONCE(pg->resume_opcode, le32_to_cpu(hdr->opcode));
++		atomic_inc(&pg->num_resume);
++		pm_system_wakeup();
++		break;
++	case PMIC_GLINK_WAKE_QUIET:
++		atomic_inc(&pg->num_quiet);
++		/* In suspend-to-idle, let the loop run the dark-wake check */
++		s2idle_wake();
++		break;
++	case PMIC_GLINK_WAKE_NONE:
++		break;
++	}
++
+ 	return 0;
+ }
+ 
++/*
++ * Runs after a wakeup that no wakeup interrupt explains, see
++ * pm_dark_wake_register(). The clients list does not change during system
++ * sleep: probing is blocked and user space is frozen.
++ */
++static enum pm_dark_wake pmic_glink_dark_wake(void)
++{
++	struct pmic_glink_client *client;
++	unsigned int quiet, resume;
++	struct pmic_glink *pg;
++
++	guard(mutex)(&__pmic_glink_lock);
++	pg = __pmic_glink;
++	if (!pg || !READ_ONCE(pg->sleeping))
++		return PM_DARK_WAKE_UNKNOWN;
++
++	resume = atomic_xchg(&pg->num_resume, 0);
++	quiet = atomic_xchg(&pg->num_quiet, 0);
++
++	if (resume) {
++		dev_info(pg->dev, "wakeup: message for owner %u, opcode %#x\n",
++			 READ_ONCE(pg->resume_owner), READ_ONCE(pg->resume_opcode));
++		return PM_DARK_WAKE_RESUME;
++	}
++
++	if (!quiet)
++		return PM_DARK_WAKE_UNKNOWN;
++
++	list_for_each_entry(client, &pg->clients, node) {
++		if (client->check && client->check(client->priv)) {
++			dev_info(pg->dev, "wakeup: battery status needs user space\n");
++			return PM_DARK_WAKE_RESUME;
++		}
++	}
++
++	/* An event that came during the checks */
++	if (atomic_read(&pg->num_resume))
++		return PM_DARK_WAKE_RESUME;
++
++	dark_wakes++;
++	dev_info(pg->dev, "%u battery status message(s) only, back to sleep (%u)\n",
++		 quiet, dark_wakes);
++
++	return PM_DARK_WAKE_SLEEP;
++}
++
++static int pmic_glink_suspend_noirq(struct device *dev)
++{
++	struct pmic_glink *pg = dev_get_drvdata(dev);
++
++	atomic_set(&pg->num_quiet, 0);
++	atomic_set(&pg->num_resume, 0);
++	WRITE_ONCE(pg->sleeping, pg->dark_wake_registered && READ_ONCE(dark_wake));
++
++	return 0;
++}
++
++static int pmic_glink_resume_noirq(struct device *dev)
++{
++	struct pmic_glink *pg = dev_get_drvdata(dev);
++
++	WRITE_ONCE(pg->sleeping, false);
++
++	return 0;
++}
++
++static const struct dev_pm_ops pmic_glink_pm_ops = {
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(pmic_glink_suspend_noirq, pmic_glink_resume_noirq)
++};
++
+ static void pmic_glink_aux_release(struct device *dev)
+ {
+ 	of_node_put(dev->of_node);
+@@ -375,6 +530,12 @@ static int pmic_glink_probe(struct platform_device *pdev)
+ 	__pmic_glink = pg;
+ 	mutex_unlock(&__pmic_glink_lock);
+ 
++	ret = pm_dark_wake_register(pmic_glink_dark_wake);
++	if (ret)
++		dev_warn(&pdev->dev, "no dark wakes: %d\n", ret);
++	else
++		pg->dark_wake_registered = true;
++
+ 	return 0;
+ 
+ out_release_aux_devices:
+@@ -396,6 +557,9 @@ static void pmic_glink_remove(struct platform_device *pdev)
+ {
+ 	struct pmic_glink *pg = dev_get_drvdata(&pdev->dev);
+ 
++	if (pg->dark_wake_registered)
++		pm_dark_wake_unregister(pmic_glink_dark_wake);
++
+ 	pdr_handle_release(pg->pdr);
+ 
+ 	if (pg->client_mask & BIT(PMIC_GLINK_CLIENT_BATT))
+@@ -437,6 +601,7 @@ static struct platform_driver pmic_glink_driver = {
+ 	.driver = {
+ 		.name = "qcom_pmic_glink",
+ 		.of_match_table = pmic_glink_of_match,
++		.pm = pm_sleep_ptr(&pmic_glink_pm_ops),
+ 	},
+ };
+ 
+diff --git a/include/linux/soc/qcom/pmic_glink.h b/include/linux/soc/qcom/pmic_glink.h
+index 7cddf10..f0d919b 100644
+--- a/include/linux/soc/qcom/pmic_glink.h
++++ b/include/linux/soc/qcom/pmic_glink.h
+@@ -30,4 +30,21 @@ struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
+ 						       void *priv);
+ void pmic_glink_client_register(struct pmic_glink_client *client);
+ 
++/**
++ * enum pmic_glink_wake - meaning of a message received during system sleep
++ * @PMIC_GLINK_WAKE_NONE: no event, like a reply to a request of the client
++ * @PMIC_GLINK_WAKE_QUIET: status news only; the system may go back to sleep
++ *	if the check of the client agrees
++ * @PMIC_GLINK_WAKE_RESUME: an event that needs the whole system
++ */
++enum pmic_glink_wake {
++	PMIC_GLINK_WAKE_NONE,
++	PMIC_GLINK_WAKE_QUIET,
++	PMIC_GLINK_WAKE_RESUME,
++};
++
++void pmic_glink_client_set_dark_wake(struct pmic_glink_client *client,
++				     enum pmic_glink_wake (*classify)(const void *, size_t, void *),
++				     bool (*check)(void *));
++
+ #endif

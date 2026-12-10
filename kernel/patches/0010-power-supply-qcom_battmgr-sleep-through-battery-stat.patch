@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cecil <cecilthecoder@proton.me>
+Date: Wed, 9 Dec 2026 17:22:28 -0700
+Subject: [PATCH 10/10] power: supply: qcom_battmgr: sleep through battery
+ status messages
+
+The ADSP's battery manager sends a notification for every battery
+percent, and each one wakes a Snapdragon X laptop from deep sleep for a
+full resume. With pmic_glink's dark_wake set, sort them:
+
+- battery status, info, property and charging-state notifications are
+  QUIET; replies are NONE; USB and wireless charger notifications, and
+  anything else, RESUME.
+- After a wakeup with only QUIET messages, the check asks the firmware
+  for the battery status, as the SC8280XP and X1E80100 firmware sends no
+  notification when a charger comes or goes. The system resumes if the
+  charging source changed, if the status cannot be read, or if the
+  battery is discharging at or below dark_wake_capacity percent (5 by
+  default), so that user space can still act on a low battery.
+
+Only for the SC8280XP and X1E80100 firmware, whose status reply carries
+the charging source and lets the driver work out the percentage.
+---
+ drivers/power/supply/qcom_battmgr.c | 98 +++++++++++++++++++++++++++++
+ 1 file changed, 98 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 4b7be6b..1029021 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ #include <linux/auxiliary_bus.h>
++#include <linux/delay.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -1631,6 +1632,97 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+ }
+ 
++/*
++ * Dark wakes (pmic_glink.dark_wake=1): battery status messages received during
++ * system sleep don't wake the system up, unless the check below finds a
++ * reason. The SC8280XP and X1E80100 firmware sends no message of its own when
++ * a charger is plugged in or out, so the check asks for the battery status.
++ */
++static unsigned int dark_wake_capacity = 5;
++module_param(dark_wake_capacity, uint, 0644);
++MODULE_PARM_DESC(dark_wake_capacity,
++		 "Battery percentage at or below which a battery status message wakes the system up while discharging (default 5)");
++
++static enum pmic_glink_wake qcom_battmgr_classify(const void *data, size_t len, void *priv)
++{
++	const struct qcom_battmgr_message *msg = data;
++	unsigned int notification;
++
++	/* Replies, to the check below among others */
++	if (le32_to_cpu(msg->hdr.opcode) != BATTMGR_NOTIFICATION)
++		return PMIC_GLINK_WAKE_NONE;
++
++	if (len != sizeof(msg->hdr) + sizeof(msg->notification))
++		return PMIC_GLINK_WAKE_RESUME;
++
++	notification = le32_to_cpu(msg->notification) & 0xff;
++	switch (notification) {
++	case NOTIF_BAT_STATUS:
++	case NOTIF_BAT_INFO:
++	case NOTIF_BAT_PROPERTY:
++	case NOTIF_BAT_CHARGING_STATE:
++		return PMIC_GLINK_WAKE_QUIET;
++	default:
++		return PMIC_GLINK_WAKE_RESUME;
++	}
++}
++
++static bool qcom_battmgr_dark_wake_check(void *priv)
++{
++	struct qcom_battmgr *battmgr = priv;
++	unsigned int percent, status;
++	bool ac, usb, wls, changed;
++	int ret, tries = 0;
++
++	if (!battmgr->service_up)
++		return true;
++
++	/* A worker may be talking to the firmware: wait for it, but not long */
++	while (!mutex_trylock(&battmgr->lock)) {
++		if (++tries > 20) {
++			dev_info(battmgr->dev, "dark wake: battery manager busy\n");
++			return true;
++		}
++		msleep(50);
++	}
++
++	ac = battmgr->ac.online;
++	usb = battmgr->usb.online;
++	wls = battmgr->wireless.online;
++
++	ret = qcom_battmgr_update_status(battmgr);
++
++	changed = ac != battmgr->ac.online || usb != battmgr->usb.online ||
++		  wls != battmgr->wireless.online;
++	percent = battmgr->status.percent;
++	status = battmgr->status.status;
++
++	mutex_unlock(&battmgr->lock);
++
++	if (ret) {
++		dev_info(battmgr->dev, "dark wake: no battery status: %d\n", ret);
++		return true;
++	}
++
++	if (changed) {
++		dev_info(battmgr->dev, "dark wake: charger changed\n");
++		return true;
++	}
++
++	if (percent > 100) {
++		dev_info(battmgr->dev, "dark wake: battery percentage unknown\n");
++		return true;
++	}
++
++	if (status == POWER_SUPPLY_STATUS_DISCHARGING &&
++	    percent <= READ_ONCE(dark_wake_capacity)) {
++		dev_info(battmgr->dev, "dark wake: battery at %u%%\n", percent);
++		return true;
++	}
++
++	return false;
++}
++
+ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ {
+ 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
+@@ -1796,6 +1888,12 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	if (IS_ERR(battmgr->client))
+ 		return PTR_ERR(battmgr->client);
+ 
++	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
++	    battmgr->variant == QCOM_BATTMGR_X1E80100)
++		pmic_glink_client_set_dark_wake(battmgr->client,
++						qcom_battmgr_classify,
++						qcom_battmgr_dark_wake_check);
++
+ 	pmic_glink_client_register(battmgr->client);
+ 
+ 	return 0;

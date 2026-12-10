@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cecil <cecilthecoder@proton.me>
+Date: Wed, 9 Dec 2026 17:20:27 -0700
+Subject: [PATCH 08/10] PM: suspend: let a dark-wake check put the system back
+ to sleep
+
+On Snapdragon X laptops the ADSP's battery manager wakes the SoC from
+deep sleep (PSCI SYSTEM_SUSPEND) for every battery percent. The wake
+comes through the GLINK interrupt, which is not a wakeup interrupt
+(IRQF_NO_SUSPEND), so nothing records it, and the kernel resumes devices
+and user space for a message that only says "battery status changed".
+x86 has the same problem with EC events and keeps it in the kernel
+(acpi_s2idle_wake()); platform suspend has only ->suspend_again(), which
+runs after the early resume of all devices and belongs to the platform.
+
+Add one optional check that a driver can install. It runs after a wakeup
+that no wakeup interrupt or event explains, with interrupts enabled,
+user space frozen and devices still in their noirq-suspended state:
+
+- after ->enter() of a platform suspend, before the secondary CPUs and the
+  devices are resumed; if it returns PM_DARK_WAKE_SLEEP, the system goes
+  straight back into syscore_suspend() and ->enter();
+- in the suspend-to-idle loop, where it can end the loop with
+  PM_DARK_WAKE_RESUME for an event that has no wakeup interrupt.
+
+The wakeup interrupts stay armed while it runs, so a lid, key or power
+button that comes meanwhile still resumes the system.
+---
+ include/linux/suspend.h | 23 +++++++++++
+ kernel/power/suspend.c  | 88 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 111 insertions(+)
+
+diff --git a/include/linux/suspend.h b/include/linux/suspend.h
+index b02876f..1509b55 100644
+--- a/include/linux/suspend.h
++++ b/include/linux/suspend.h
+@@ -142,6 +142,21 @@ struct platform_s2idle_ops {
+ 	void (*end)(void);
+ };
+ 
++/**
++ * enum pm_dark_wake - verdict of a dark-wake check, see pm_dark_wake_register()
++ * @PM_DARK_WAKE_UNKNOWN: nothing known about this wakeup; the PM core does
++ *	what it would do without a check (resume after a platform suspend,
++ *	keep sleeping in suspend-to-idle)
++ * @PM_DARK_WAKE_SLEEP: only events that need no user space were seen, and
++ *	they have been handled: go back to sleep
++ * @PM_DARK_WAKE_RESUME: an event needs the whole system: resume
++ */
++enum pm_dark_wake {
++	PM_DARK_WAKE_UNKNOWN,
++	PM_DARK_WAKE_SLEEP,
++	PM_DARK_WAKE_RESUME,
++};
++
+ #ifdef CONFIG_SUSPEND
+ extern suspend_state_t pm_suspend_target_state;
+ extern suspend_state_t mem_sleep_current;
+@@ -256,6 +271,9 @@ extern void __init pm_states_init(void);
+ extern void s2idle_set_ops(const struct platform_s2idle_ops *ops);
+ extern void s2idle_wake(void);
+ 
++extern int pm_dark_wake_register(enum pm_dark_wake (*check)(void));
++extern void pm_dark_wake_unregister(enum pm_dark_wake (*check)(void));
++
+ /**
+  * arch_suspend_disable_irqs - disable IRQs for suspend
+  *
+@@ -296,6 +314,11 @@ static inline bool idle_should_enter_s2idle(void) { return false; }
+ static inline void __init pm_states_init(void) {}
+ static inline void s2idle_set_ops(const struct platform_s2idle_ops *ops) {}
+ static inline void s2idle_wake(void) {}
++static inline int pm_dark_wake_register(enum pm_dark_wake (*check)(void))
++{
++	return -ENOSYS;
++}
++static inline void pm_dark_wake_unregister(enum pm_dark_wake (*check)(void)) {}
+ #endif /* !CONFIG_SUSPEND */
+ 
+ static inline bool pm_suspend_in_progress(void)
+diff --git a/kernel/power/suspend.c b/kernel/power/suspend.c
+index 32c055d..457aee3 100644
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -83,6 +83,74 @@ void s2idle_set_ops(const struct platform_s2idle_ops *ops)
+ 	unlock_system_sleep(sleep_flags);
+ }
+ 
++static enum pm_dark_wake (*pm_dark_wake_check)(void);
++
++/**
++ * pm_dark_wake_register - Install a check that can put the system back to sleep.
++ * @check: Function deciding about a wakeup, see enum pm_dark_wake.
++ *
++ * Some wakeups only carry news for the kernel, like a battery status message
++ * from a firmware that has no way to tell its wakeups apart. @check is called
++ * after such a wakeup, before any device is resumed: from the suspend-to-idle
++ * loop, and after a platform suspend (->enter()) has returned. It runs in
++ * process context with interrupts enabled, user space frozen and the devices
++ * in their noirq-suspended state; after a platform suspend only the boot CPU
++ * is online. It may sleep and talk to firmware through interrupts that are not
++ * suspended (IRQF_NO_SUSPEND). The wakeup interrupts stay armed meanwhile, so
++ * a real wakeup that comes while it runs resumes the system.
++ *
++ * Only one check can be installed.
++ *
++ * Return: 0, or -EBUSY if another check is installed.
++ */
++int pm_dark_wake_register(enum pm_dark_wake (*check)(void))
++{
++	unsigned int sleep_flags;
++	int ret = 0;
++
++	sleep_flags = lock_system_sleep();
++	if (pm_dark_wake_check)
++		ret = -EBUSY;
++	else
++		pm_dark_wake_check = check;
++	unlock_system_sleep(sleep_flags);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(pm_dark_wake_register);
++
++/**
++ * pm_dark_wake_unregister - Remove a check installed by pm_dark_wake_register().
++ * @check: The function that was passed to pm_dark_wake_register().
++ */
++void pm_dark_wake_unregister(enum pm_dark_wake (*check)(void))
++{
++	unsigned int sleep_flags;
++
++	sleep_flags = lock_system_sleep();
++	if (pm_dark_wake_check == check)
++		pm_dark_wake_check = NULL;
++	unlock_system_sleep(sleep_flags);
++}
++EXPORT_SYMBOL_GPL(pm_dark_wake_unregister);
++
++/* Called with system_transition_mutex held, so the check cannot go away. */
++static enum pm_dark_wake pm_dark_wake(void)
++{
++	enum pm_dark_wake verdict;
++
++	if (!pm_dark_wake_check)
++		return PM_DARK_WAKE_UNKNOWN;
++
++	verdict = pm_dark_wake_check();
++
++	/* A wakeup interrupt or event that came meanwhile wins. */
++	if (pm_wakeup_pending())
++		return PM_DARK_WAKE_RESUME;
++
++	return verdict;
++}
++
+ static void s2idle_begin(void)
+ {
+ 	s2idle_state = S2IDLE_STATE_NONE;
+@@ -151,6 +219,11 @@ static void s2idle_loop(void)
+ 			break;
+ 		}
+ 
++		if (pm_dark_wake() == PM_DARK_WAKE_RESUME) {
++			pm_pr_dbg("dark-wake check: resume\n");
++			break;
++		}
++
+ 		if (s2idle_ops && s2idle_ops->check)
+ 			s2idle_ops->check();
+ 
+@@ -422,6 +495,7 @@ void __weak arch_suspend_enable_irqs(void)
+  */
+ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ {
++	bool entered;
+ 	int error;
+ 
+ 	error = platform_suspend_prepare(state);
+@@ -461,6 +535,8 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	arch_suspend_disable_irqs();
+ 	BUG_ON(!irqs_disabled());
+ 
++ Sleep_again:
++	entered = false;
+ 	system_state = SYSTEM_SUSPEND;
+ 
+ 	error = syscore_suspend();
+@@ -472,6 +548,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 			error = suspend_ops->enter(state);
+ 			trace_suspend_resume(TPS("machine_suspend"),
+ 				state, false);
++			entered = !error;
+ 		} else if (*wakeup) {
+ 			error = -EBUSY;
+ 		}
+@@ -483,6 +560,17 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	arch_suspend_enable_irqs();
+ 	BUG_ON(irqs_disabled());
+ 
++	/*
++	 * Woken up without a wakeup interrupt or event: let the dark-wake check
++	 * decide whether anything needs the rest of the system.
++	 */
++	if (entered && !pm_wakeup_pending() &&
++	    pm_dark_wake() == PM_DARK_WAKE_SLEEP) {
++		pm_pr_dbg("dark-wake check: back to sleep\n");
++		arch_suspend_disable_irqs();
++		goto Sleep_again;
++	}
++
+  Enable_cpus:
+ 	pm_sleep_enable_secondary_cpus();
+ 
