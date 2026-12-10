@@ -137,7 +137,23 @@ let
       sc -m VIDEO_OV05C10
       # Keyboard extras: mic-mute key and LED, Acer hotkeys (kernel/patches/0006).
       sc -m HID_ACER_ASPIRE_AI
+      # Verifiable module signatures (kernel-build/secureboot/PLAN.md, part 1). nixpkgs signs
+      # modules with kmodigest (common-flags.nix: cmd_sign): one key-less certificate per module,
+      # which the kernel only trusts once inserted into the image (postInstall below). So: no
+      # random build key, ECDSA built in (verifying ecdsa.ko would need ECDSA), and room for the
+      # certificates. Same values as nixpkgs' common-config.nix. Only where modules are signed
+      # (the everyday kernel; the testing kernel doesn't sign).
+      if grep -q '^CONFIG_MODULE_SIG_ALL=y' .config; then
+        sc --set-str MODULE_SIG_KEY "" -e CRYPTO_ECDSA -e SYSTEM_EXTRA_CERTIFICATE \
+           --set-val SYSTEM_EXTRA_CERTIFICATE_SIZE ${toString (12000 * 260)}
+      fi
       make ${lib.escapeShellArgs makeFlags} olddefconfig
+      if grep -q '^CONFIG_MODULE_SIG_ALL=y' .config; then
+        grep -q '^CONFIG_MODULE_SIG_KEY=""' .config
+        for o in CRYPTO_ECDSA SYSTEM_EXTRA_CERTIFICATE; do
+          grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o lost" >&2; exit 1; }
+        done
+      fi
       for o in DEVTMPFS CGROUPS SQUASHFS SQUASHFS_XZ SQUASHFS_ZSTD BLK_DEV_LOOP; do
         grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o lost" >&2; exit 1; }
       done
@@ -223,5 +239,19 @@ in
       mv -- "$NIX_BUILD_TOP/kernel-src" "$kernelSrcStore"
       cd "$kernelSrcStore"
     '' + (old.preInstall or "");
+    # Insert the modules' kmodigest certificates into vmlinux and rebuild the boot image, so the
+    # kernel can verify its modules (see the config above). What nixpkgs' rebuild-image.nix does
+    # as a separate derivation, done here so `out` stays one ordinary output. Runs before
+    # nixpkgs' own postInstall, which merges the .cer files into modules.cer and trims the tree.
+    postInstall = ''
+      if grep -q '^CONFIG_MODULE_SIG_ALL=y' "$buildRoot/.config"; then
+        cerDir="$modules/lib/modules/${modDirVersion}"
+        (cd "$cerDir" && sed 's/$/.cer/' modules.order | xargs -d'\n' cat) > "$NIX_BUILD_TOP/modules.cer"
+        echo "inserting $(wc -c < "$NIX_BUILD_TOP/modules.cer") bytes of module certificates"
+        "$buildRoot/scripts/insert-sys-cert" -b "$buildRoot/vmlinux" -c "$NIX_BUILD_TOP/modules.cer"
+        make "''${makeFlags[@]}" 'MAKE=$(MAKE_COMMAND) --assume-old=vmlinux' vmlinuz.efi
+        cp -f "$buildRoot/arch/arm64/boot/vmlinuz.efi" "$out/vmlinuz.efi"
+      fi
+    '' + (old.postInstall or "");
   });
 }
