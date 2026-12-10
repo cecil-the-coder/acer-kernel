@@ -139,6 +139,10 @@ let
       sc -m HID_ACER_ASPIRE_AI
       # Kernel log kept across a hardware reset (modules/acer-pstore.nix: ramoops in RAM).
       sc -e PSTORE_CONSOLE
+      # Qualcomm SPSS (Pluton) TPM, Omarchy's stack (kernel/patches/0016-0028). Built in, as
+      # Omarchy does: the TPM must be there before systemd-cryptsetup in the initrd. Inert until the
+      # device tree describes the SPSS link (modules/acer-tpm.nix, acer.tpm.enable).
+      sc -e RPMSG_QCOM_GLINK_SPSS -e QCOM_SPSS_NVM -e TCG_QCOM_SPSS -e TCG_QCOM_FTPM
       # Verifiable module signatures (kernel-build/secureboot/PLAN.md, part 1). nixpkgs signs
       # modules with kmodigest (common-flags.nix: cmd_sign): one key-less certificate per module,
       # which the kernel only trusts once inserted into the image (postInstall below). So: no
@@ -156,7 +160,7 @@ let
           grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o lost" >&2; exit 1; }
         done
       fi
-      for o in DEVTMPFS CGROUPS SQUASHFS SQUASHFS_XZ SQUASHFS_ZSTD BLK_DEV_LOOP; do
+      for o in DEVTMPFS CGROUPS SQUASHFS SQUASHFS_XZ SQUASHFS_ZSTD BLK_DEV_LOOP RPMSG_QCOM_GLINK_SPSS QCOM_SPSS_NVM TCG_QCOM_SPSS; do
         grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o lost" >&2; exit 1; }
       done
       for o in AUTOFS_FS ISO9660_FS OVERLAY_FS VFAT_FS NLS_UTF8 EC_ACER_ASPIRE_AI VIDEO_OV05C10 HID_ACER_ASPIRE_AI; do
