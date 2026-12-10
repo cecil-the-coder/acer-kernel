@@ -5,10 +5,13 @@ and announces system sleep, following Acer's ACPI tables. Like the keyboard's _P
 sets the EC's keyboard-ready bit, which the hotkeys and the mic-mute LED depend on,
 and clears it again before sleep, at shutdown and on removal, as Windows does.
 Hibernation stops and restarts the feed but does not announce sleep to the EC.
+It also exposes the keyboard light (platform::kbd_backlight, with Fn+F11
+changes reported) and its idle timeout, and applies the BIOS "media keys first"
+setting through the EC's Fn-lock reset.
 
 ---
 diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
-index 3d3e5df..6973cdb 100644
+index 3d3e5df..74a6831 100644
 --- a/drivers/platform/arm64/Kconfig
 +++ b/drivers/platform/arm64/Kconfig
 @@ -151,6 +151,17 @@ config EC_LENOVO_THINKPAD_T14S
@@ -18,7 +21,7 @@ index 3d3e5df..6973cdb 100644
 +config EC_ACER_ASPIRE_AI
 +	tristate "Acer Aspire 16 AI (Snapdragon X) Embedded Controller driver"
 +	depends on ARCH_QCOM || COMPILE_TEST
-+	depends on I2C && HWMON && THERMAL
++	depends on I2C && HWMON && THERMAL && LEDS_CLASS
 +	help
 +	  Driver for the embedded controller of the Acer Aspire 16 AI
 +	  (A16-11M). It sends the SoC temperature the EC needs to run the
@@ -43,10 +46,10 @@ index fe4c493..00b86cb 100644
  obj-$(CONFIG_EC_ASUS_PROART_PZ13) += asus-proart-pz13-ec.o
 diff --git a/drivers/platform/arm64/acer-aspire-ai-ec.c b/drivers/platform/arm64/acer-aspire-ai-ec.c
 new file mode 100644
-index 0000000..2638225
+index 0000000..090c8a9
 --- /dev/null
 +++ b/drivers/platform/arm64/acer-aspire-ai-ec.c
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,565 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Embedded controller of the Acer Aspire 16 AI (A16-11M, Snapdragon X).
@@ -63,6 +66,8 @@ index 0000000..2638225
 +#include <linux/delay.h>
 +#include <linux/hwmon.h>
 +#include <linux/i2c.h>
++#include <linux/kstrtox.h>
++#include <linux/leds.h>
 +#include <linux/ktime.h>
 +#include <linux/minmax.h>
 +#include <linux/module.h>
@@ -88,6 +93,11 @@ index 0000000..2638225
 +#define ACER_EC_SLEEP		0xa6	/* the EC clears the bits after the exit */
 +#define ACER_EC_SLEEP_ENTER	BIT(6)
 +#define ACER_EC_SLEEP_EXIT	BIT(7)
++#define ACER_EC_SLEEP_FN_RESET	BIT(5)	/* the EC clears Fn lock (F keys -> media), then the bit */
++#define ACER_EC_KBL_TIMEOUT	0x06	/* keyboard light off after n s idle; 0 = never (BIOS: 30/0) */
++#define ACER_EC_FN_DEFAULT	0x07	/* bit 0: BIOS "Function key behavior" (1 = F keys first) */
++#define ACER_EC_KBL_LEVEL	0x31	/* keyboard light: 0 off, 1 half, 2 full (Fn+F11 cycles) */
++#define ACER_EC_KBL_MAX		2
 +#define ACER_EC_TEMP_LO		0xb0	/* SoC temperature, 0.1 degrees C */
 +#define ACER_EC_TEMP_HI		0xb1
 +
@@ -127,6 +137,8 @@ index 0000000..2638225
 +	bool fan_on;
 +	bool exit_pending;	/* the EC still has to hear that we are awake */
 +	ktime_t last_sent;	/* when the EC last took a temperature */
++	struct led_classdev kbl;	/* keyboard light */
++	int kbl_level;		/* last level seen, to report Fn+F11 changes */
 +};
 +
 +static int acer_ec_write(struct acer_ec *ec, u8 addr, u8 val)
@@ -194,6 +206,18 @@ index 0000000..2638225
 +		ret = acer_ec_read(ec, ACER_EC_KBD);
 +	if (ret >= 0 && !(ret & ACER_EC_KBD_READY))
 +		ret = acer_ec_write(ec, ACER_EC_KBD, ret | ACER_EC_KBD_READY);
++	/*
++	 * The EC comes up (and back from sleep) with Fn lock on, i.e. F keys
++	 * first, whatever the BIOS setting says. The BIOS stores that setting in
++	 * 0x07 bit 0; when it asks for media keys, request the EC's Fn-lock reset.
++	 */
++	if (ret >= 0)
++		ret = acer_ec_read(ec, ACER_EC_FN_DEFAULT);
++	if (ret >= 0 && !(ret & BIT(0))) {
++		ret = acer_ec_read(ec, ACER_EC_SLEEP);
++		if (ret >= 0)
++			ret = acer_ec_write(ec, ACER_EC_SLEEP, ret | ACER_EC_SLEEP_FN_RESET);
++	}
 +	if (ret < 0)
 +		dev_warn_ratelimited(&ec->client->dev,
 +				     "failed to announce wake-up: %d\n", ret);
@@ -248,6 +272,38 @@ index 0000000..2638225
 +		   ACER_EC_REPORT_START + (temp - ACER_EC_FAN_ON) * 2);
 +}
 +
++/* Fn+F11 changes the level in the EC without an event: notice it here. */
++static void acer_ec_poll_kbl(struct acer_ec *ec)
++{
++	int level;
++
++	scoped_guard(mutex, &ec->lock)
++		level = acer_ec_read(ec, ACER_EC_KBL_LEVEL);
++	if (level < 0 || level > ACER_EC_KBL_MAX || level == READ_ONCE(ec->kbl_level))
++		return;
++	WRITE_ONCE(ec->kbl_level, level);
++	led_classdev_notify_brightness_hw_changed(&ec->kbl, level);
++}
++
++static enum led_brightness acer_ec_kbl_get(struct led_classdev *led)
++{
++	struct acer_ec *ec = container_of(led, struct acer_ec, kbl);
++
++	return READ_ONCE(ec->kbl_level);
++}
++
++static int acer_ec_kbl_set(struct led_classdev *led, enum led_brightness value)
++{
++	struct acer_ec *ec = container_of(led, struct acer_ec, kbl);
++	int ret;
++
++	guard(mutex)(&ec->lock);
++	ret = acer_ec_write(ec, ACER_EC_KBL_LEVEL, value);
++	if (ret >= 0)
++		WRITE_ONCE(ec->kbl_level, value);
++	return ret < 0 ? ret : 0;
++}
++
 +static void acer_ec_work(struct work_struct *work)
 +{
 +	struct acer_ec *ec = container_of(to_delayed_work(work), struct acer_ec, work);
@@ -261,6 +317,8 @@ index 0000000..2638225
 +				     "failed to send the temperature: %d\n", ret);
 +	else
 +		WRITE_ONCE(ec->last_sent, ktime_get());
++
++	acer_ec_poll_kbl(ec);
 +
 +	queue_delayed_work(ec->wq, &ec->work, ACER_EC_INTERVAL);
 +}
@@ -279,8 +337,37 @@ index 0000000..2638225
 +}
 +static DEVICE_ATTR_RO(temp_age_ms);
 +
++static ssize_t kbd_backlight_timeout_show(struct device *dev,
++					  struct device_attribute *attr, char *buf)
++{
++	struct acer_ec *ec = dev_get_drvdata(dev);
++	int ret;
++
++	scoped_guard(mutex, &ec->lock)
++		ret = acer_ec_read(ec, ACER_EC_KBL_TIMEOUT);
++	return ret < 0 ? ret : sysfs_emit(buf, "%d\n", ret);
++}
++
++static ssize_t kbd_backlight_timeout_store(struct device *dev,
++					   struct device_attribute *attr,
++					   const char *buf, size_t count)
++{
++	struct acer_ec *ec = dev_get_drvdata(dev);
++	u8 val;
++	int ret;
++
++	ret = kstrtou8(buf, 0, &val);
++	if (ret)
++		return ret;
++	scoped_guard(mutex, &ec->lock)
++		ret = acer_ec_write(ec, ACER_EC_KBL_TIMEOUT, val);
++	return ret < 0 ? ret : count;
++}
++static DEVICE_ATTR_RW(kbd_backlight_timeout);
++
 +static struct attribute *acer_ec_attrs[] = {
 +	&dev_attr_temp_age_ms.attr,
++	&dev_attr_kbd_backlight_timeout.attr,
 +	NULL
 +};
 +ATTRIBUTE_GROUPS(acer_ec);
@@ -394,6 +481,19 @@ index 0000000..2638225
 +	dev_info(dev, "EC sleep flags at probe: %#04x\n", ret);
 +	ec->exit_pending = true;
 +	ec->last_sent = ktime_get();
++
++	scoped_guard(mutex, &ec->lock)
++		ret = acer_ec_read(ec, ACER_EC_KBL_LEVEL);
++	ec->kbl_level = ret < 0 ? 0 : min(ret, ACER_EC_KBL_MAX);
++	ec->kbl.name = "platform::kbd_backlight";
++	ec->kbl.max_brightness = ACER_EC_KBL_MAX;
++	ec->kbl.brightness = ec->kbl_level;
++	ec->kbl.brightness_get = acer_ec_kbl_get;
++	ec->kbl.brightness_set_blocking = acer_ec_kbl_set;
++	ec->kbl.flags = LED_BRIGHT_HW_CHANGED;
++	ret = devm_led_classdev_register(dev, &ec->kbl);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register the keyboard light\n");
 +
 +	ec->wq = alloc_ordered_workqueue("acer_ec", WQ_MEM_RECLAIM | WQ_HIGHPRI);
 +	if (!ec->wq)
