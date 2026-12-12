@@ -1,4 +1,7 @@
-platform: arm64: add the Acer Aspire 16 AI embedded controller
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cecil <cecilthecoder@proton.me>
+Date: 2026-12-08 05:45:05 -0700
+Subject: [PATCH] platform: arm64: add the Acer Aspire 16 AI embedded controller
 
 Sends the SoC temperature the EC needs to run the fan, reports the fan speed
 and announces system sleep, following Acer's ACPI tables. Like the keyboard's _PS0, it

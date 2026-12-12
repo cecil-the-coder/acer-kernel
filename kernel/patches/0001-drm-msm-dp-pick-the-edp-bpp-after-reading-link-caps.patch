@@ -1,4 +1,7 @@
-drm/msm/dp: pick the eDP bpp again once the link capabilities are known
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cecil <cecilthecoder@proton.me>
+Date: 2026-12-07 23:31:44 -0700
+Subject: [PATCH] drm/msm/dp: pick the eDP bpp again once the link capabilities are known
 
 msm_dp_display_atomic_pre_enable() chooses the bpp before
 msm_dp_display_prepare_link() has read the eDP sink's DPCD, so the first

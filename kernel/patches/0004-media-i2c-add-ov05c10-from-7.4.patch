@@ -1,4 +1,7 @@
-media: i2c: add the OmniVision OV05C10 driver from Linux 7.4
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cecil <cecilthecoder@proton.me>
+Date: 2026-12-08 10:40:50 -0700
+Subject: [PATCH] media: i2c: add the OmniVision OV05C10 driver from Linux 7.4
 
 For the front webcam of the Acer Aspire 16 AI. Changes for 7.3: an OF match,
 .s_stream through v4l2_subdev_s_stream_helper (7.3's CAMSS calls nothing else),

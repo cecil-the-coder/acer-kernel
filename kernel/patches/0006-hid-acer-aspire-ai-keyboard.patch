@@ -1,4 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cecil <cecilthecoder@proton.me>
+Date: 2026-12-09 06:43:45 -0700
 Subject: [PATCH] HID: add a driver for the Acer Aspire 16 AI keyboard
 
 The keyboard controller of the Acer Aspire 16 AI (A16-11M, Snapdragon X)

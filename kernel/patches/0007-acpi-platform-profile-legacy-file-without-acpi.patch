@@ -1,4 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cecil <cecilthecoder@proton.me>
+Date: 2026-12-09 06:43:45 -0700
 Subject: [PATCH] ACPI: platform_profile: keep the legacy file on device-tree systems
 
 On device-tree laptops ACPI is disabled, so only the class interface
